@@ -22,6 +22,7 @@ package rikka.sui.server.bridge;
 import static rikka.sui.server.ServerConstants.LOGGER;
 
 import android.annotation.SuppressLint;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ServiceManager;
@@ -35,142 +36,101 @@ public class BridgeServiceClient {
     private static class DeathRecipient implements IBinder.DeathRecipient {
 
         private final IBinder binder;
+        private final Handler handler;
+        private final Listener listener;
 
-        public DeathRecipient(IBinder binder) {
+        DeathRecipient(IBinder binder, Handler handler, Listener listener) {
             this.binder = binder;
+            this.handler = handler;
+            this.listener = listener;
         }
 
         @Override
-        @SuppressLint("DiscouragedPrivateApi")
         public void binderDied() {
-            binder.unlinkToDeath(this, 0);
-            synchronized (BridgeServiceClient.class) {
-                if (linkedBridgeService == binder && linkedDeathRecipient == this) {
-                    linkedBridgeService = null;
-                    linkedDeathRecipient = null;
-                }
-            }
+            // Serialize death notifications and registration on the server's main handler.
+            // A stale notification must not invalidate a replacement bridge.
+            handler.post(this::handleDeath);
+        }
 
+        private void handleDeath() {
+            if (linkedDeathRecipient != this) return;
+            linkedDeathRecipient = null;
             LOGGER.i("service %s is dead.", BridgeConstants.SERVICE_NAME);
+            clearServiceManagerCache();
+            listener.onSystemServerRestarted();
+        }
+    }
 
-            try {
-                //noinspection JavaReflectionMemberAccess
-                Field field = ServiceManager.class.getDeclaredField("sServiceManager");
-                field.setAccessible(true);
-                field.set(null, null);
+    @SuppressLint("DiscouragedPrivateApi")
+    private static void clearServiceManagerCache() {
+        try {
+            //noinspection JavaReflectionMemberAccess
+            Field field = ServiceManager.class.getDeclaredField("sServiceManager");
+            field.setAccessible(true);
+            field.set(null, null);
 
-                //noinspection JavaReflectionMemberAccess
-                field = ServiceManager.class.getDeclaredField("sCache");
-                field.setAccessible(true);
-                Object sCache = field.get(null);
-                if (sCache instanceof Map) {
-                    //noinspection rawtypes
-                    ((Map) sCache).clear();
-                }
-                LOGGER.i("clear ServiceManager");
-            } catch (Throwable e) {
-                LOGGER.w(e, "clear ServiceManager");
+            //noinspection JavaReflectionMemberAccess
+            field = ServiceManager.class.getDeclaredField("sCache");
+            field.setAccessible(true);
+            Object sCache = field.get(null);
+            if (sCache instanceof Map) {
+                //noinspection rawtypes
+                ((Map) sCache).clear();
             }
-
-            sendToBridge(true);
+            LOGGER.i("clear ServiceManager");
+        } catch (Throwable e) {
+            LOGGER.w(e, "clear ServiceManager");
         }
     }
 
     public interface Listener {
 
         void onSystemServerRestarted();
-
-        void onResponseFromBridgeService(boolean response);
     }
 
-    private static Listener listener;
-    private static IBinder linkedBridgeService;
+    // Accessed only on the server's main handler.
     private static DeathRecipient linkedDeathRecipient;
 
-    private static void linkBridgeServiceDeathRecipient(IBinder bridgeService) throws Throwable {
-        synchronized (BridgeServiceClient.class) {
-            if (linkedBridgeService != null && linkedDeathRecipient != null) {
-                linkedBridgeService.unlinkToDeath(linkedDeathRecipient, 0);
-                linkedBridgeService = null;
-                linkedDeathRecipient = null;
+    private static void linkBridgeServiceDeathRecipient(IBinder bridgeService, Handler handler, Listener listener)
+            throws Throwable {
+        DeathRecipient previous = linkedDeathRecipient;
+        if (previous != null && previous.binder == bridgeService) return;
+        DeathRecipient recipient = new DeathRecipient(bridgeService, handler, listener);
+        bridgeService.linkToDeath(recipient, 0);
+        linkedDeathRecipient = recipient;
+        if (previous != null) {
+            try {
+                previous.binder.unlinkToDeath(previous, 0);
+            } catch (java.util.NoSuchElementException ignored) {
+                // The old bridge may already have died. Its queued callback is stale.
             }
-
-            DeathRecipient recipient = new DeathRecipient(bridgeService);
-            bridgeService.linkToDeath(recipient, 0);
-            linkedBridgeService = bridgeService;
-            linkedDeathRecipient = recipient;
         }
     }
 
-    private static void sendToBridge(boolean isRestart) {
-        IBinder bridgeService;
-        do {
-            bridgeService = ServiceManager.getService(BridgeConstants.SERVICE_NAME);
-            if (bridgeService != null && bridgeService.pingBinder()) {
-                break;
-            }
-
-            LOGGER.i("service %s is not started, wait 1s.", BridgeConstants.SERVICE_NAME);
-
-            try {
-                //noinspection BusyWait
-                Thread.sleep(1000);
-            } catch (Throwable e) {
-                LOGGER.w("sleep", e);
-            }
-        } while (true);
-
-        if (isRestart && listener != null) {
-            listener.onSystemServerRestarted();
-        }
-
+    // A single attempt on the main handler; the caller owns the retry schedule.
+    // Never restart Zygote: Zygisk may be disabled or Sui may have been loaded late.
+    public static boolean send(Handler handler, Listener listener) {
+        Parcel data = null;
+        Parcel reply = null;
         try {
-            linkBridgeServiceDeathRecipient(bridgeService);
+            IBinder bridgeService = ServiceManager.getService(BridgeConstants.SERVICE_NAME);
+            if (bridgeService == null || !bridgeService.pingBinder()) return false;
+            linkBridgeServiceDeathRecipient(bridgeService, handler, listener);
+            data = Parcel.obtain();
+            reply = Parcel.obtain();
+            data.writeInterfaceToken(BridgeConstants.SERVICE_DESCRIPTOR);
+            data.writeInt(BridgeConstants.ACTION_SEND_BINDER);
+            data.writeStrongBinder(SuiService.getInstance());
+            if (!bridgeService.transact(BridgeConstants.TRANSACTION_CODE, data, reply, 0)) return false;
+            reply.readException();
+            return true;
         } catch (Throwable e) {
-            LOGGER.w(e, "linkToDeath");
-            sendToBridge(false);
-            return;
+            LOGGER.w(e, "send binder");
+            return false;
+        } finally {
+            if (data != null) data.recycle();
+            if (reply != null) reply.recycle();
         }
-
-        boolean res = false;
-        for (int i = 0; i < 3; i++) {
-            Parcel data = Parcel.obtain();
-            Parcel reply = Parcel.obtain();
-            try {
-                data.writeInterfaceToken(BridgeConstants.SERVICE_DESCRIPTOR);
-                data.writeInt(BridgeConstants.ACTION_SEND_BINDER);
-                IBinder binder = SuiService.getInstance();
-                LOGGER.v("binder %s", binder);
-                data.writeStrongBinder(binder);
-                res = bridgeService.transact(BridgeConstants.TRANSACTION_CODE, data, reply, 0);
-                reply.readException();
-            } catch (Throwable e) {
-                LOGGER.e(e, "send binder");
-            } finally {
-                data.recycle();
-                reply.recycle();
-            }
-
-            if (res) break;
-
-            LOGGER.w("no response from bridge, retry in 1s");
-
-            try {
-                Thread.sleep(1000);
-            } catch (InterruptedException ignored) {
-            }
-        }
-
-        // Registration failures are retried by SuiService. Never restart Zygote
-        // here: Zygisk may be disabled or Sui may have been loaded late.
-        if (listener != null) {
-            listener.onResponseFromBridgeService(res);
-        }
-    }
-
-    public static void send(Listener listener) {
-        BridgeServiceClient.listener = listener;
-        sendToBridge(false);
     }
 
     public static void notifyStarted() {

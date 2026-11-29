@@ -219,7 +219,8 @@ bool StopNamedPair() {
     return !alive();
 }
 
-bool PairHealthy(pid_t group = -1) {
+// Process identity/liveness only. The Java servers own Binder registration and retry.
+bool PairAlive(pid_t group = -1) {
     std::vector<Process> processes;
     if (!FindServerProcesses(processes) || processes.size() != 2 ||
         processes[0].uid == processes[1].uid)
@@ -621,9 +622,10 @@ int RunSupervisor(const std::string& module) {
             StopOwnedPair(pair);
         } else if (pair.pid > 0 && Clock::now() >= next_pair_check) {
             bool exited = LeaderExited(pair.pid);
-            if (!exited && PairHealthy(pair.pid)) {
+            if (!exited && PairAlive(pair.pid)) {
                 if (!pair.running)
-                    LOGI("Sui process pair is running");
+                    LOGI(
+                        "Sui process pair is running (Binder readiness is managed by the servers)");
                 pair.running = true;
                 backoff = 1;
             } else if (pair.running || exited ||
@@ -726,7 +728,7 @@ int run_sui_supervisor_main(int argc, char** argv) {
     if (module.empty() || module[0] != '/')
         return 1;
     if (argc == 3 && strcmp(argv[2], "--status") == 0)
-        return PairHealthy() ? 0 : 1;
+        return PairAlive() ? 0 : 1;
     if (argc == 3 && strcmp(argv[2], "--prune-legacy-all") == 0) {
         sui::legacy::PruneStaleDexRuntimes(true);
         return 0;

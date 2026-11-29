@@ -83,6 +83,7 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
     private static boolean shellMode = false;
     private final Object uidSyncLock = new Object();
     private final Runnable retryUidSync = () -> syncUidsToSystemServer();
+    private volatile boolean bridgeRegistered;
     private final java.util.concurrent.ConcurrentHashMap<String, DelegatedPermissionCallback>
             delegatedPermissionCallbacks = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -772,6 +773,12 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
     private boolean syncUidsToSystemServer() {
         if (shellMode) return false;
         synchronized (uidSyncLock) {
+            // Registration publishes the current snapshot on success. Do not keep
+            // polling an absent bridge independently of the registration retry.
+            if (!bridgeRegistered) {
+                mainHandler.removeCallbacks(retryUidSync);
+                return false;
+            }
             boolean applied = BridgeServiceClient.syncUids(
                     configManager.getHiddenUids(),
                     getRootUidsWithSystem(),
@@ -780,7 +787,7 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
                     configManager.getDefaultPermissionFlags(),
                     (configManager.getGlobalSettings() & SuiConfigManager.FLAG_LEGACY_SHIZUKU_BINDER_COMPAT) != 0);
             mainHandler.removeCallbacks(retryUidSync);
-            if (!applied) {
+            if (!applied && bridgeRegistered) {
                 LOGGER.w("permission snapshot sync failed, retrying");
                 mainHandler.postDelayed(retryUidSync, 1000);
             }
@@ -1012,35 +1019,35 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
         return result;
     }
 
+    private static final long MAX_BRIDGE_RETRY_MS = 60_000;
+    private long bridgeRetryMs = 1000;
+
     private final Runnable registerTask = new Runnable() {
         @Override
         public void run() {
-            BridgeServiceClient.send(new BridgeServiceClient.Listener() {
-                @Override
-                public void onSystemServerRestarted() {
-                    LOGGER.w("system restarted, re-registering...");
-                    mainHandler.post(registerTask);
-                }
-
-                @Override
-                public void onResponseFromBridgeService(boolean response) {
-                    if (response) {
-                        LOGGER.i("SUCCESS: Service binder sent to bridge.");
-                        // Only the root server manages UID lists.
-                        // The shell server must NOT call syncUids, or it would overwrite
-                        // the root server's rootUids/shellUids with its empty config.
-                        if (!shellMode) {
-                            syncUidsToSystemServer();
-                        }
-                    } else {
-                        LOGGER.w("FAILURE: No response from bridge. Retrying in 1s...");
-                        // dumpSuiProcess();
-                        mainHandler.postDelayed(registerTask, 1000);
-                    }
-                }
-            });
+            if (BridgeServiceClient.send(mainHandler, SuiService.this::onBridgeDied)) {
+                bridgeRegistered = true;
+                bridgeRetryMs = 1000;
+                LOGGER.i("SUCCESS: Service binder sent to bridge.");
+                // Only the root server publishes the UID snapshot.
+                if (!shellMode) syncUidsToSystemServer();
+                return;
+            }
+            bridgeRegistered = false;
+            LOGGER.w("Service binder not ready, retrying in %d ms", bridgeRetryMs);
+            mainHandler.postDelayed(this, bridgeRetryMs);
+            bridgeRetryMs = Math.min(bridgeRetryMs * 2, MAX_BRIDGE_RETRY_MS);
         }
     };
+
+    private void onBridgeDied() {
+        bridgeRegistered = false;
+        bridgeRetryMs = 1000;
+        mainHandler.removeCallbacks(retryUidSync);
+        mainHandler.removeCallbacks(registerTask);
+        LOGGER.w("system restarted, re-registering...");
+        mainHandler.post(registerTask);
+    }
 
     public SuiService() {
         super();
