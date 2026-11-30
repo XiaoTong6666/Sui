@@ -1,14 +1,28 @@
 # Nightly Build
 
 - **Version:** `v13.5.4.3`
-- **VersionCode:** `596`
-- **Commit:** [`dfbb97c`](https://github.com/XiaoTong6666/Sui/commit/dfbb97c31edf29a63b67623f0f26aa86699fc6be)
-- **Build time:** `3m 11s`
-- **SHA256:** `2afccf08c6a46afcbfc6a527d9f6b07a0ae06fe32c2436b7d15da2ace824d2fd`
+- **VersionCode:** `597`
+- **Commit:** [`0a9f053`](https://github.com/XiaoTong6666/Sui/commit/0a9f053da3c1592a52fa39ec2d0a2ae609af12bf)
+- **Build time:** `2m 54s`
+- **SHA256:** `d480a505f0a81bc11ee9c107013b94536d0d02d81e246fc5769fe04e1cdfb942`
 
 ## Message
 
 ```text
-fix(server): back off bridge registration retries, Meow
+build(deps): bump com.materialkolor:material-color-utilities-android (#159)
 
+Bumps [com.materialkolor:material-color-utilities-android](https://github.com/jordond/materialkolor) from 6.0.0 to 6.1.0.
+- [Release notes](https://github.com/jordond/materialkolor/releases)
+- [Commits](https://github.com/jordond/materialkolor/compare/6.0.0...6.1.0)
+
+---
+updated-dependencies:
+- dependency-name: com.materialkolor:material-color-utilities-android
+  dependency-version: 6.1.0
+  dependency-type: direct:production
+  update-type: version-update:semver-minor
+...
+
+Signed-off-by: dependabot[bot] <support@github.com>
+Co-authored-by: dependabot[bot] <xiaotong6666@users.noreply.github.com>
 ```
