@@ -67,7 +67,6 @@ constexpr std::string_view kCompatibilityTags[] = {
     "SuiViewModel",
     "SuiShortcutRPC",
     "SQLiteDataBaseRemoteCompat",
-    "AppLabelCache",
     "AppIconCache",
     "LayoutInflaterKt",
     "TextUtilsCompat",

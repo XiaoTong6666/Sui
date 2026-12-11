@@ -41,7 +41,6 @@ import rikka.sui.R;
 import rikka.sui.util.Log;
 import rikka.sui.util.MaterialTonalColors;
 import rikka.sui.util.MiuixTonalColors;
-import rikka.sui.util.MonetSettings;
 import rikka.sui.util.UiDebugMode;
 import rikka.sui.util.UiStyleSettings;
 
@@ -82,32 +81,11 @@ public class AppActivity extends AppCompatActivity {
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
-        if (!UiDebugMode.ENABLED) {
-            UiStyleSettings.syncFromServerAsync(this, changed -> {
-                if (changed) {
-                    runOnUiThread(() -> {
-                        if (!isFinishing() && !isDestroyed()) recreate();
-                    });
-                }
-            });
-        }
         final boolean materialUi = UiStyleSettings.isMaterial(this);
         setTheme(materialUi ? R.style.Theme_Sui_Material : R.style.Theme_Sui);
 
         final boolean monetEnabled =
-                materialUi ? UiStyleSettings.isMaterialDynamicColorEnabled(this) : MonetSettings.isMonetEnabled(this);
-        if (!materialUi && !UiDebugMode.ENABLED) {
-            MonetSettings.syncFromServerAsync(this, (changed, enabled) -> {
-                if (!changed) {
-                    return;
-                }
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        recreate();
-                    }
-                });
-            });
-        }
+                materialUi ? UiStyleSettings.isMaterialDynamicColorEnabled(this) : UiStyleSettings.isMonetEnabled(this);
         if (monetEnabled) {
             DynamicColors.applyToActivityIfAvailable(this);
         }
@@ -162,6 +140,19 @@ public class AppActivity extends AppCompatActivity {
             }
         } catch (Throwable t) {
             Log.e("Sui", "Fatal error in AppActivity.onCreate", t);
+        }
+
+        if (!UiDebugMode.ENABLED) {
+            UiStyleSettings.syncFromServerAsync(
+                    this,
+                    () -> runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        boolean syncedMaterial = UiStyleSettings.isMaterial(this);
+                        boolean syncedMonet = syncedMaterial
+                                ? UiStyleSettings.isMaterialDynamicColorEnabled(this)
+                                : UiStyleSettings.isMonetEnabled(this);
+                        if (materialUi != syncedMaterial || monetEnabled != syncedMonet) recreate();
+                    }));
         }
     }
 

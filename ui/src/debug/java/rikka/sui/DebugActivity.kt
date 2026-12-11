@@ -30,7 +30,6 @@ import com.google.android.material.color.MaterialColors
 import rikka.sui.management.ManagementFragment
 import rikka.sui.util.MaterialTonalColors
 import rikka.sui.util.MiuixTonalColors
-import rikka.sui.util.MonetSettings
 import rikka.sui.util.UiStyleSettings
 
 class DebugActivity : AppCompatActivity() {
@@ -43,7 +42,7 @@ class DebugActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val materialUi = UiStyleSettings.isMaterial(this)
         setTheme(if (materialUi) R.style.Theme_Sui_Material else R.style.Theme_Sui)
-        val monetEnabled = if (materialUi) UiStyleSettings.isMaterialDynamicColorEnabled(this) else MonetSettings.isMonetEnabled(this)
+        val monetEnabled = if (materialUi) UiStyleSettings.isMaterialDynamicColorEnabled(this) else UiStyleSettings.isMonetEnabled(this)
         if (monetEnabled) {
             com.google.android.material.color.DynamicColors
                 .applyToActivityIfAvailable(this)

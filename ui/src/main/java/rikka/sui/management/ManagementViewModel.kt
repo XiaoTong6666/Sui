@@ -36,10 +36,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.sui.model.AppInfo
 import rikka.sui.util.AppInfoComparator
-import rikka.sui.util.AppLabelCache
 import rikka.sui.util.BridgeServiceClient
 import rikka.sui.util.Log
-import rikka.sui.util.MonetSettings
 import rikka.sui.util.UiDebugMode
 import rikka.sui.util.UiStyleSettings
 
@@ -118,7 +116,7 @@ class ManagementViewModel : ViewModel() {
 
         if (uiDebugMode) {
             isMonetEnabled = newState
-            MonetSettings.setMonetEnabled(context, newState)
+            UiStyleSettings.setMonetEnabled(context, newState)
             onResult(true)
             return
         }
@@ -130,7 +128,7 @@ class ManagementViewModel : ViewModel() {
             withContext(Dispatchers.Main) {
                 if (success) {
                     isMonetEnabled = newState
-                    MonetSettings.setMonetEnabled(context, newState)
+                    UiStyleSettings.setMonetEnabled(context, newState)
                 }
                 onResult(success)
             }
@@ -271,7 +269,7 @@ class ManagementViewModel : ViewModel() {
             val prefs = context.getSharedPreferences(previewPrefs, Context.MODE_PRIVATE)
             previewSettings = prefs
             showOnlyShizukuApps = prefs.getBoolean("show_only_shizuku", showOnlyShizukuApps)
-            isMonetEnabled = MonetSettings.isMonetEnabled(context)
+            isMonetEnabled = UiStyleSettings.isMonetEnabled(context)
             isLegacyShizukuBinderCompatEnabled = prefs.getBoolean("legacy_compat", false)
             isKsuNoEscapeEnabled = prefs.getBoolean("ksu_no_escape", false)
             adbRootMode = prefs.getInt("adb_root_mode", ADB_ROOT_OFF)
@@ -312,7 +310,13 @@ class ManagementViewModel : ViewModel() {
                         result.mapNotNull { app ->
                             val applicationInfo = app?.packageInfo?.applicationInfo ?: return@mapNotNull null
                             async(labelDispatcher) {
-                                app.label = AppLabelCache.loadLabel(pm, applicationInfo)
+                                app.label = try {
+                                    applicationInfo.loadLabel(pm)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: RuntimeException) {
+                                    applicationInfo.packageName
+                                }
                             }
                         }.awaitAll()
                     }
@@ -324,8 +328,8 @@ class ManagementViewModel : ViewModel() {
                 displayList()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
-                Log.e("SuiViewModel", "THE SMOKING GUN! The final error is:", e)
+            } catch (e: Exception) {
+                Log.e("SuiViewModel", "Failed to load application list", e)
                 appList.postValue(Resource.error(e, null))
             }
         }

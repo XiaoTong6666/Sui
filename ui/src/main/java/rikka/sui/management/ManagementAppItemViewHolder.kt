@@ -53,7 +53,6 @@ import rikka.sui.util.MiuixPressHelper
 import rikka.sui.util.MiuixSmoothCardDrawable
 import rikka.sui.util.MiuixSquircleProvider
 import rikka.sui.util.MiuixTonalColors
-import rikka.sui.util.MonetSettings
 import rikka.sui.util.UiStyleSettings
 import rikka.sui.util.UserHandleCompat
 import rikka.sui.util.applyMiuixPopupStyle
@@ -118,7 +117,7 @@ class ManagementAppItemViewHolder private constructor(
         } else {
             var normalColor = context.getColor(R.color.miuix_card_normal)
             val isNight = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-            if (MonetSettings.isMonetEnabled(context)) {
+            if (UiStyleSettings.isMonetEnabled(context)) {
                 val accent = MaterialColors.getColor(itemView, androidx.appcompat.R.attr.colorAccent)
                 normalColor = MiuixTonalColors.fromAccent(accent, isNight).surfaceContainer
             }

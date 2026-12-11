@@ -66,7 +66,7 @@ public final class MiuixTonalColors {
 
     public static int primaryForTheme(Context context) {
         int fallback = MaterialColors.getColor(context, androidx.appcompat.R.attr.colorPrimary, 0xff277af7);
-        if (!MonetSettings.isMonetEnabled(context)) {
+        if (!UiStyleSettings.isMonetEnabled(context)) {
             return fallback;
         }
         int accent = MaterialColors.getColor(context, androidx.appcompat.R.attr.colorAccent, fallback);

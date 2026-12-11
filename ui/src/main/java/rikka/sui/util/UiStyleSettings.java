@@ -23,15 +23,12 @@ import android.content.SharedPreferences;
 
 public final class UiStyleSettings {
 
-    public interface SyncCallback {
-        void onSynced(boolean changed);
-    }
-
     public static final String MIUIX = "miuix";
     public static final String MATERIAL = "material";
 
     private static final String PREFS_NAME = "sui_settings";
     private static final String KEY_UI_STYLE = "ui_style";
+    private static final String KEY_MONET_ENABLED = "monet_enabled";
     private static final String KEY_MATERIAL_DYNAMIC_COLOR = "material_dynamic_color_enabled";
 
     private UiStyleSettings() {}
@@ -55,6 +52,14 @@ public final class UiStyleSettings {
                 .apply();
     }
 
+    public static boolean isMonetEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_MONET_ENABLED, false);
+    }
+
+    public static void setMonetEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_MONET_ENABLED, enabled).apply();
+    }
+
     public static boolean isMaterialDynamicColorEnabled(Context context) {
         return prefs(context).getBoolean(KEY_MATERIAL_DYNAMIC_COLOR, true);
     }
@@ -71,30 +76,27 @@ public final class UiStyleSettings {
         return BridgeServiceClient.updateGlobalSettings(mask, value);
     }
 
-    public static boolean syncFromServer(Context context) {
-        Integer flags = BridgeServiceClient.getGlobalSettingsOrNull();
-        if (flags == null) return false;
-        String style = (flags & BridgeServiceClient.FLAG_UI_MATERIAL) != 0 ? MATERIAL : MIUIX;
-        boolean dynamic = (flags & BridgeServiceClient.FLAG_MATERIAL_DYNAMIC_DISABLED) == 0;
-        boolean changed = !style.equals(getStyle(context)) || dynamic != isMaterialDynamicColorEnabled(context);
-        if (changed) {
-            prefs(context)
-                    .edit()
-                    .putString(KEY_UI_STYLE, style)
-                    .putBoolean(KEY_MATERIAL_DYNAMIC_COLOR, dynamic)
-                    .apply();
-        }
-        return changed;
-    }
-
-    public static void syncFromServerAsync(Context context, SyncCallback callback) {
-        Context appContext = context.getApplicationContext();
+    public static void syncFromServerAsync(Context context, Runnable onSynced) {
+        SharedPreferences preferences = prefs(context);
         new Thread(
                         () -> {
-                            boolean changed = syncFromServer(appContext);
-                            if (callback != null) callback.onSynced(changed);
+                            Integer flags = BridgeServiceClient.getGlobalSettingsOrNull();
+                            if (flags == null) return;
+
+                            preferences
+                                    .edit()
+                                    .putString(
+                                            KEY_UI_STYLE,
+                                            (flags & BridgeServiceClient.FLAG_UI_MATERIAL) != 0 ? MATERIAL : MIUIX)
+                                    .putBoolean(
+                                            KEY_MATERIAL_DYNAMIC_COLOR,
+                                            (flags & BridgeServiceClient.FLAG_MATERIAL_DYNAMIC_DISABLED) == 0)
+                                    .putBoolean(
+                                            KEY_MONET_ENABLED, (flags & BridgeServiceClient.FLAG_MONET_DISABLED) == 0)
+                                    .apply();
+                            onSynced.run();
                         },
-                        "Sui-ui-style-sync")
+                        "Sui-appearance-sync")
                 .start();
     }
 }

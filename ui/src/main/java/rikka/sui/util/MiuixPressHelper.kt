@@ -234,7 +234,7 @@ fun PopupMenu.applyMiuixPopupStyle(
                         val radiusPx = 16f * listView.context.resources.displayMetrics.density
                         var bgColor = ContextCompat.getColor(listView.context, R.color.miuix_card_normal)
                         val isNight = (listView.context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-                        if (MonetSettings.isMonetEnabled(listView.context)) {
+                        if (UiStyleSettings.isMonetEnabled(listView.context)) {
                             val accent = listView.context.theme.resolveColor(androidx.appcompat.R.attr.colorAccent)
                             bgColor = MiuixTonalColors.fromAccent(accent, isNight).surfaceContainerHigh
                         }
