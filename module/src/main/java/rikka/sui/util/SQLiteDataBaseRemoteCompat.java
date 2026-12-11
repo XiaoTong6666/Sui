@@ -30,8 +30,9 @@ public class SQLiteDataBaseRemoteCompat {
     private static final String TAG = "SQLiteDataBaseRemoteCompat";
 
     @SuppressLint("WrongConstant")
-    public static SQLiteDatabase openDatabase(String path, DatabaseErrorHandler errorHandler) {
-        File file = new File(path);
+    public static SQLiteDatabase openDatabase(String path) {
+        // Keep corrupt files for Sui's database recovery on every supported Android version.
+        DatabaseErrorHandler errorHandler = database -> Log.w(TAG, "database corrupted");
 
         int openFlags = SQLiteDatabase.OPEN_READWRITE
                 | SQLiteDatabase.CREATE_IF_NECESSARY
@@ -41,13 +42,12 @@ public class SQLiteDataBaseRemoteCompat {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             SQLiteDatabase.OpenParams.Builder params = new SQLiteDatabase.OpenParams.Builder()
                     .addOpenFlags(openFlags)
-                    .setErrorHandler(sqLiteDatabase -> Log.w(TAG, "database corrupted"));
+                    .setErrorHandler(errorHandler);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 params.setSynchronousMode("NORMAL");
             }
-            return SQLiteDatabase.openDatabase(file, params.build());
-        } else {
-            return SQLiteDatabase.openDatabase(path, null, openFlags, errorHandler);
+            return SQLiteDatabase.openDatabase(new File(path), params.build());
         }
+        return SQLiteDatabase.openDatabase(path, null, openFlags, errorHandler);
     }
 }

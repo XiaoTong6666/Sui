@@ -23,6 +23,8 @@ import android.content.ContentValues;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteDatabaseCorruptException;
+import android.system.ErrnoException;
+import android.system.Os;
 import androidx.annotation.Nullable;
 import java.io.File;
 import rikka.sui.server.SuiConfig.PackageEntry;
@@ -32,11 +34,7 @@ public class SuiDatabase {
 
     private SuiDatabase() {}
 
-    static {
-        DATABASE_PATH = (new File("/data/adb/sui/sui.db")).getPath();
-    }
-
-    private static final String DATABASE_PATH;
+    private static final String DATABASE_PATH = "/data/adb/sui/sui.db";
     private static final String[] DATABASE_FILE_SUFFIXES = {"", "-journal", "-shm", "-wal"};
     private static final String UID_CONFIG_TABLE = "uid_configs";
     private static SQLiteDatabase databaseInternal;
@@ -61,17 +59,6 @@ public class SuiDatabase {
         return false;
     }
 
-    private static void closeDatabase(SQLiteDatabase database) {
-        if (database == null) {
-            return;
-        }
-        try {
-            database.close();
-        } catch (Throwable e) {
-            ServerConstants.LOGGER.w(e, "close database after failed initialization");
-        }
-    }
-
     private static boolean hasOrphanedDatabaseFiles() {
         if ((new File(DATABASE_PATH)).exists()) {
             return false;
@@ -86,54 +73,67 @@ public class SuiDatabase {
 
     @Nullable private static File createBackupDirectory(String reason) {
         File parent = (new File(DATABASE_PATH)).getParentFile();
-        if (parent == null) {
-            return null;
-        }
-
         String name = "database-" + reason + "-" + System.currentTimeMillis();
         File directory = new File(parent, name);
         for (int index = 1; directory.exists(); ++index) {
             directory = new File(parent, name + "-" + index);
         }
-        return directory.mkdir() ? directory : null;
+        try {
+            Os.mkdir(directory.getAbsolutePath(), 0700);
+            return directory;
+        } catch (ErrnoException e) {
+            ServerConstants.LOGGER.w(e, "Cannot create database backup directory %s", directory);
+            return null;
+        }
     }
 
-    private static void quarantineDatabaseFiles(String reason) {
-        File databaseFile = new File(DATABASE_PATH);
+    private static boolean quarantineDatabaseFiles(String reason) {
         File backupDirectory = createBackupDirectory(reason);
-        for (String suffix : DATABASE_FILE_SUFFIXES) {
-            File source = new File(DATABASE_PATH + suffix);
-            if (!source.exists()) {
-                continue;
-            }
-            if (backupDirectory == null || !source.renameTo(new File(backupDirectory, source.getName()))) {
-                ServerConstants.LOGGER.w("Cannot back up database file %s", source);
-            }
-        }
+        if (backupDirectory == null) return false;
 
-        if (backupDirectory != null) {
-            ServerConstants.LOGGER.w("Quarantined database files to %s", backupDirectory);
+        for (int i = 0; i < DATABASE_FILE_SUFFIXES.length; i++) {
+            File source = new File(DATABASE_PATH + DATABASE_FILE_SUFFIXES[i]);
+            if (!source.exists()) continue;
+            if (source.renameTo(new File(backupDirectory, source.getName()))) continue;
+
+            ServerConstants.LOGGER.w("Cannot back up database file %s", source);
+            for (int j = i - 1; j >= 0; j--) {
+                File original = new File(DATABASE_PATH + DATABASE_FILE_SUFFIXES[j]);
+                File backup = new File(backupDirectory, original.getName());
+                if (backup.exists() && !backup.renameTo(original)) {
+                    ServerConstants.LOGGER.w("Cannot restore database file %s", backup);
+                }
+            }
+            backupDirectory.delete();
+            return false;
         }
-        SQLiteDatabase.deleteDatabase(databaseFile);
+        ServerConstants.LOGGER.w("Quarantined database files to %s", backupDirectory);
+        return true;
     }
 
     private static SQLiteDatabase createDatabase(boolean allowRecovery) {
         if (allowRecovery && hasOrphanedDatabaseFiles()) {
             ServerConstants.LOGGER.w("Main database is missing; quarantining orphaned auxiliary files");
-            quarantineDatabaseFiles("orphaned");
+            if (!quarantineDatabaseFiles("orphaned")) return null;
         }
 
         SQLiteDatabase database = null;
         try {
-            database = SQLiteDataBaseRemoteCompat.openDatabase(DATABASE_PATH, null);
+            database = SQLiteDataBaseRemoteCompat.openDatabase(DATABASE_PATH);
             checkDatabase(database);
             database.execSQL("CREATE TABLE IF NOT EXISTS uid_configs(uid INTEGER PRIMARY KEY, flags INTEGER);");
-        } catch (Throwable e) {
+        } catch (RuntimeException e) {
             boolean corrupt = isDatabaseCorrupt(e);
             ServerConstants.LOGGER.e(e, corrupt ? "database corrupted" : "create database");
-            closeDatabase(database);
-            if (allowRecovery && corrupt) {
-                quarantineDatabaseFiles("corrupt");
+            if (database != null) {
+                try {
+                    database.close();
+                } catch (RuntimeException closeError) {
+                    ServerConstants.LOGGER.w(closeError, "close database after failed initialization");
+                    return null;
+                }
+            }
+            if (allowRecovery && corrupt && quarantineDatabaseFiles("corrupt")) {
                 return createDatabase(false);
             }
             return null;
