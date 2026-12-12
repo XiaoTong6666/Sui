@@ -378,6 +378,9 @@ pid_t Spawn(const std::vector<std::string>& args, bool new_group = false) {
         if (setpgid(0, 0) != 0 || prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent)
             _exit(127);
     }
+    // The inherited working directory may have been replaced during a module update.
+    if (chdir("/") != 0)
+        _exit(127);
     // Do not inherit the supervisor's cooperative stop handler before exec.
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
