@@ -1,29 +1,14 @@
 # Nightly Build
 
 - **Version:** `v13.5.4.3`
-- **VersionCode:** `601`
-- **Commit:** [`5f7f753`](https://github.com/XiaoTong6666/Sui/commit/5f7f7536b909e5e24d43de3a4cf984be04d7c4c3)
-- **Build time:** `3m 14s`
-- **SHA256:** `23e85e12a2a92cae73685a4164741f88ccd6813db0d793ca617be97e6bed68b7`
+- **VersionCode:** `602`
+- **Commit:** [`f394819`](https://github.com/XiaoTong6666/Sui/commit/f3948198fc8b88ae6a1e279dd58cf2c02439521f)
+- **Build time:** `2m 56s`
+- **SHA256:** `f9f7a9353d6ad36c0d5fdfd8885764b27ec5e0a25cc251abbd629fe291731a75`
 
 ## Message
 
 ```text
-build(deps): bump org.jetbrains.kotlin.android from 2.4.21 to 2.5.0 (#163)
+refactor(server): extend default hidden packages
 
-Bumps [org.jetbrains.kotlin.android](https://github.com/JetBrains/kotlin) from 2.4.21 to 2.5.0.
-- [Release notes](https://github.com/JetBrains/kotlin/releases)
-- [Changelog](https://github.com/JetBrains/kotlin/blob/master/ChangeLog.md)
-- [Commits](https://github.com/JetBrains/kotlin/compare/v2.4.21...v2.5.0)
-
----
-updated-dependencies:
-- dependency-name: org.jetbrains.kotlin.android
-  dependency-version: 2.5.0
-  dependency-type: direct:production
-  update-type: version-update:semver-minor
-...
-
-Signed-off-by: dependabot[bot] <support@github.com>
-Co-authored-by: dependabot[bot] <xiaotong6666@users.noreply.github.com>
 ```
