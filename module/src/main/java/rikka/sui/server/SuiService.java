@@ -963,10 +963,6 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
         mainHandler.postDelayed(callback, DELEGATED_PERMISSION_CALLBACK_TIMEOUT_MS);
     }
 
-    private int waitForPackage(String packageName, boolean forever) {
-        return waitForPackage(new String[] {packageName}, forever);
-    }
-
     private SystemPackage waitForPackageMetadata(String name, String fileName) {
         while (true) {
             SystemPackage systemPackage = SystemPackages.readPackageMetadata(filesPath, fileName);
@@ -978,28 +974,6 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
             }
 
             LOGGER.w("can't read %s package metadata, wait 1s", name);
-
-            try {
-                //noinspection BusyWait
-                Thread.sleep(1000);
-            } catch (InterruptedException ignored) {
-            }
-        }
-    }
-
-    private int waitForPackage(String[] packageNames, boolean forever) {
-        while (true) {
-            for (String packageName : packageNames) {
-                ApplicationInfo ai = PackageManagerApis.getApplicationInfoNoThrow(packageName, 0, 0);
-                if (ai != null) {
-                    LOGGER.i("uid for %s is %d", packageName, ai.uid);
-                    return ai.uid;
-                }
-            }
-
-            LOGGER.w("can't find %s, wait 1s", java.util.Arrays.toString(packageNames));
-
-            if (!forever) return -1;
 
             try {
                 //noinspection BusyWait
@@ -1069,9 +1043,12 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
 
         // Skip root-only setup when running as shell server
         if (!shellMode) {
-            int gmsUid = waitForPackage("com.google.android.gms", false);
-            if (gmsUid > 0) {
-                configManager.update(gmsUid, SuiConfig.MASK_PERMISSION, SuiConfig.FLAG_HIDDEN);
+            for (String packageName :
+                    new String[] {"com.google.android.gms", "com.eltavine.duckdetector", "icu.nullptr.nativetest"}) {
+                ApplicationInfo applicationInfo = PackageManagerApis.getApplicationInfoNoThrow(packageName, 0, 0);
+                if (applicationInfo != null) {
+                    configManager.update(applicationInfo.uid, SuiConfig.MASK_PERMISSION, SuiConfig.FLAG_HIDDEN);
+                }
             }
         }
 
