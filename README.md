@@ -1,28 +1,16 @@
 # Nightly Build
 
 - **Version:** `v13.5.4.3`
-- **VersionCode:** `597`
-- **Commit:** [`0a9f053`](https://github.com/XiaoTong6666/Sui/commit/0a9f053da3c1592a52fa39ec2d0a2ae609af12bf)
-- **Build time:** `2m 54s`
-- **SHA256:** `d480a505f0a81bc11ee9c107013b94536d0d02d81e246fc5769fe04e1cdfb942`
+- **VersionCode:** `599`
+- **Commit:** [`953efa3`](https://github.com/XiaoTong6666/Sui/commit/953efa3f192f012aafcedeec25c37a4a0daa008f)
+- **Build time:** `1m 59s`
+- **SHA256:** `ea5a7c45255d2447353e55c2ec3c2ddd020bbd3ef6f9ae86d6fa59fc9c315687`
 
 ## Message
 
 ```text
-build(deps): bump com.materialkolor:material-color-utilities-android (#159)
+fix(database): preserve files when recovery fails, Meow
 
-Bumps [com.materialkolor:material-color-utilities-android](https://github.com/jordond/materialkolor) from 6.0.0 to 6.1.0.
-- [Release notes](https://github.com/jordond/materialkolor/releases)
-- [Commits](https://github.com/jordond/materialkolor/compare/6.0.0...6.1.0)
+Stop recovery when quarantine or database closure fails. Restore earlier moves on partial quarantine failure and use a non-deleting corruption handler across supported Android versions.
 
----
-updated-dependencies:
-- dependency-name: com.materialkolor:material-color-utilities-android
-  dependency-version: 6.1.0
-  dependency-type: direct:production
-  update-type: version-update:semver-minor
-...
-
-Signed-off-by: dependabot[bot] <support@github.com>
-Co-authored-by: dependabot[bot] <xiaotong6666@users.noreply.github.com>
 ```
