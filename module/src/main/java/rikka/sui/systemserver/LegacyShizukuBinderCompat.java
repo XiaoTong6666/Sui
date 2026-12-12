@@ -128,7 +128,7 @@ final class LegacyShizukuBinderCompat {
             }
 
             // Only the running root server can serve the legacy callback.
-            if (BridgeService.get() == null || isShizukuInstalled(callingUid)) {
+            if (BridgeService.get() == null || shouldDeferToShizuku(callingUid)) {
                 return false;
             }
 
@@ -186,9 +186,39 @@ final class LegacyShizukuBinderCompat {
                 && SHIZUKU_PACKAGE.equals(intent.getPackage());
     }
 
-    private static boolean isShizukuInstalled(int uid) {
+    private static boolean shouldDeferToShizuku(int uid) {
         ApplicationInfo applicationInfo =
                 PackageManagerApis.getApplicationInfoNoThrow(SHIZUKU_PACKAGE, 0, uid / 100000);
-        return applicationInfo != null && applicationInfo.enabled;
+        if (applicationInfo == null || !applicationInfo.enabled) {
+            return false;
+        }
+
+        // Shizuku's manager APK may remain installed while its standalone daemon
+        // is stopped. Check the daemon on each legacy request, not at boot.
+        // Include our own process as a sanity check for process enumeration.
+        // On an unsupported or restricted platform, preserve upstream behavior.
+        try {
+            Method getPidsForCommands =
+                    android.os.Process.class.getDeclaredMethod("getPidsForCommands", String[].class);
+            int[] pids = (int[]) getPidsForCommands.invoke(
+                    null, (Object) new String[]{"shizuku_server", "system_server"});
+            if (pids == null) {
+                return true;
+            }
+            boolean sawSystemServer = false;
+            for (int pid : pids) {
+                if (pid == android.os.Process.myPid()) {
+                    sawSystemServer = true;
+                } else {
+                    // Treat any other matching process conservatively as a live
+                    // Shizuku daemon, including while it is starting or exiting.
+                    return true;
+                }
+            }
+            return !sawSystemServer;
+        } catch (Exception e) {
+            LOGGER.w(e, "cannot determine standalone Shizuku daemon state");
+            return true;
+        }
     }
 }
