@@ -21,6 +21,7 @@
 
 #define MANAGER_APPLICATION_INFO "system_ui"
 #define SETTINGS_APPLICATION_INFO "settings"
+#define SYSTEM_SERVER_ZYGISK_MARKER "/data/adb/sui/system_server_zygisk"
 
 #define DEX_NAME "sui.dex"
 #define SYSTEM_PROCESS_CLASSNAME "rikka/sui/systemserver/SystemProcess"

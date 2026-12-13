@@ -24,6 +24,9 @@
 #include <string>
 #include <sys/types.h>
 
+std::string read_small_file(const std::string& path, size_t limit = 4096);
+std::string read_proc_start_time(pid_t pid);
+
 int mkdirs(const char* pathname, mode_t mode);
 int ensure_dir(const char* path, mode_t mode);
 int copyfileat(int src_path_fd, const char* src_path, int dst_path_fd, const char* dst_path);

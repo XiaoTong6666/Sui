@@ -17,6 +17,7 @@
 #define SUI_LOG_COMPONENT "Supervisor"
 #include <logging.h>
 #include <android/api-level.h>
+#include <config.h>
 #include <misc.h>
 #include <private/ScopedFd.h>
 #include <selinux.h>
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -51,6 +53,7 @@ volatile sig_atomic_t stopping = 0;
 using Clock = std::chrono::steady_clock;
 constexpr auto kPairStartupTimeout = std::chrono::seconds(120);
 constexpr auto kStopTimeout = std::chrono::seconds(30);
+constexpr auto kTakeoverLogInterval = std::chrono::seconds(30);
 
 void OnSignal(int) {
     stopping = 1;
@@ -65,21 +68,6 @@ bool EnsureDirectory(const std::string& path, mode_t mode, uid_t uid, gid_t gid)
     return chown(path.c_str(), uid, gid) == 0 && chmod(path.c_str(), mode) == 0;
 }
 
-std::string ReadFile(const std::string& path, size_t limit = 4096) {
-    ScopedFd fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (fd.get() < 0)
-        return {};
-    std::string result;
-    char buffer[512];
-    while (result.size() < limit) {
-        ssize_t n = read_eintr(fd.get(), buffer, std::min(limit - result.size(), sizeof(buffer)));
-        if (n <= 0)
-            break;
-        result.append(buffer, static_cast<size_t>(n));
-    }
-    return result;
-}
-
 struct Metadata {
     std::string package;
     uid_t uid = static_cast<uid_t>(-1);
@@ -89,7 +77,7 @@ struct Metadata {
 
 Metadata ReadMetadata(const std::string& path) {
     Metadata meta;
-    const std::string content = ReadFile(path);
+    const std::string content = read_small_file(path);
     size_t first = content.find('\n');
     size_t second = first == std::string::npos ? first : content.find('\n', first + 1);
     if (first == std::string::npos || second == std::string::npos)
@@ -135,14 +123,14 @@ struct ProcessTarget {
 Process InspectProcess(pid_t pid, std::initializer_list<ProcessTarget> targets) {
     Process result;
     const std::string base = "/proc/" + std::to_string(pid);
-    const std::string cmdline = ReadFile(base + "/cmdline");
+    const std::string cmdline = read_small_file(base + "/cmdline");
     if (cmdline.empty())
         return result;
     result.name = cmdline.substr(0, cmdline.find('\0'));
     if (std::none_of(targets.begin(), targets.end(),
                      [&](const auto& target) { return target.name == result.name; }))
         return result;
-    const std::string status = ReadFile(base + "/status");
+    const std::string status = read_small_file(base + "/status");
     const size_t index = status.find("Uid:");
     unsigned real_uid = 0;
     if (index == std::string::npos || sscanf(status.c_str() + index, "Uid: %u", &real_uid) != 1)
@@ -152,24 +140,7 @@ Process InspectProcess(pid_t pid, std::initializer_list<ProcessTarget> targets) 
             return target.name == result.name && target.uid == result.uid;
         }))
         return result;
-    const std::string stat = ReadFile(base + "/stat");
-    const size_t paren = stat.rfind(')');
-    if (paren == std::string::npos)
-        return result;
-    size_t begin = paren + 1;
-    for (int field = 3; field <= 22; ++field) {
-        begin = stat.find_first_not_of(' ', begin);
-        if (begin == std::string::npos)
-            return result;
-        size_t end = stat.find(' ', begin);
-        if (field == 22) {
-            result.start_time = stat.substr(begin, end - begin);
-            break;
-        }
-        if (end == std::string::npos)
-            return result;
-        begin = end;
-    }
+    result.start_time = read_proc_start_time(pid);
     if (!result.start_time.empty())
         result.pid = pid;
     return result;
@@ -239,7 +210,7 @@ bool GroupHasLiveProcesses(pid_t group) {
     bool scanned = foreach_proc([&](pid_t pid) {
         if (getpgid(pid) != group)
             return false;
-        auto stat = ReadFile("/proc/" + std::to_string(pid) + "/stat");
+        auto stat = read_small_file("/proc/" + std::to_string(pid) + "/stat");
         auto paren = stat.rfind(')');
         if (paren == std::string::npos || paren + 2 >= stat.size())
             live = getpgid(pid) == group;
@@ -438,6 +409,20 @@ struct MetadataRefresh {
     std::chrono::steady_clock::time_point started;
 };
 
+void CancelMetadataRefresh(const std::string& module, MetadataRefresh& refresh) {
+    if (refresh.pid <= 0)
+        return;
+    const pid_t pid = refresh.pid;
+    LOGI("stopping Java metadata installer (pid=%d)", pid);
+    KillAndReapChild(pid);
+    refresh = {};
+    // Installer writes through per-process temporary files before renaming.
+    // A cancelled refresh must not leave those partial files behind.
+    const std::string suffix = ".new." + std::to_string(pid);
+    unlink((module + "/system_ui" + suffix).c_str());
+    unlink((module + "/settings" + suffix).c_str());
+}
+
 void StartMetadataRefresh(const std::string& module, MetadataRefresh& refresh) {
     const std::string dex = "-Djava.class.path=" + module + "/sui.dex";
     refresh.pid = Spawn({"/system/bin/app_process", dex, "/system/bin", "--nice-name=sui_installer",
@@ -567,6 +552,153 @@ int OpenSupervisorLock() {
                 O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
 }
 
+bool ModulePaused(const std::string& module) {
+    // Do not treat a temporarily absent module directory as disabled: KernelSU
+    // replaces it while applying an update.
+    // Both markers are reversible until the actual uninstall script runs.
+    return access((module + "/disable").c_str(), F_OK) == 0 ||
+           access((module + "/remove").c_str(), F_OK) == 0;
+}
+
+bool CurrentSystemServerZygiskPresent() {
+    // The root companion records a successful preServerSpecialize DEX handoff,
+    // not Binder hook readiness. Matching PID alone is insufficient: soft
+    // reboots reuse /data/adb but replace the system_server process.
+    const std::string marker = read_small_file(SYSTEM_SERVER_ZYGISK_MARKER);
+    const size_t first = marker.find('\n');
+    const size_t second = first == std::string::npos ? first : marker.find('\n', first + 1);
+    const size_t third = second == std::string::npos ? second : marker.find('\n', second + 1);
+    if (first == std::string::npos || second == std::string::npos || third == std::string::npos ||
+        third + 1 != marker.size())
+        return false;
+
+    std::string boot_id = read_small_file("/proc/sys/kernel/random/boot_id");
+    while (!boot_id.empty() && (boot_id.back() == '\n' || boot_id.back() == '\r'))
+        boot_id.pop_back();
+    if (boot_id.empty() || marker.substr(0, first) != boot_id)
+        return false;
+
+    const std::string pid_text = marker.substr(first + 1, second - first - 1);
+    if (pid_text.empty() || !std::all_of(pid_text.begin(), pid_text.end(),
+                                         [](unsigned char c) { return c >= '0' && c <= '9'; }))
+        return false;
+    char* end = nullptr;
+    errno = 0;
+    long pid = strtol(pid_text.c_str(), &end, 10);
+    if (errno || !end || *end || pid <= 0 || pid > INT_MAX)
+        return false;
+
+    const Process process = InspectProcess(static_cast<pid_t>(pid), {{"system_server", 1000}});
+    return process.pid == pid && !process.start_time.empty() &&
+           process.start_time == marker.substr(second + 1, third - second - 1);
+}
+
+bool IsSupervisor(const Process& process, const std::string& module) {
+    // Exclude --stop/--status and other applet invocations sharing argv[0].
+    std::string expected = module + "/bin/sui_supervisor";
+    expected.push_back('\0');
+    expected += module;
+    expected.push_back('\0');
+    return read_small_file("/proc/" + std::to_string(process.pid) + "/cmdline") == expected;
+}
+
+enum class ExecutableState { Same, Changed, Unknown };
+
+ExecutableState InspectSupervisorExecutable(const Process& process, const std::string& module) {
+    const std::string path = module + "/bin/sui";
+    const std::string proc_exe = "/proc/" + std::to_string(process.pid) + "/exe";
+    char link[PATH_MAX];
+    ssize_t size = readlink(proc_exe.c_str(), link, sizeof(link) - 1);
+    if (size < 0) {
+        PLOGE("cannot read supervisor executable for pid %d", process.pid);
+        return ExecutableState::Unknown;
+    }
+    if (size == static_cast<ssize_t>(sizeof(link) - 1)) {
+        LOGE("supervisor executable path is too long for pid %d", process.pid);
+        return ExecutableState::Unknown;
+    }
+    link[size] = '\0';
+    const std::string running_path(link);
+    if (running_path != path && running_path != path + " (deleted)") {
+        LOGE("unexpected supervisor executable for pid %d: %s", process.pid, link);
+        return ExecutableState::Unknown;
+    }
+
+    struct stat running{};
+    struct stat installed{};
+    if (stat(proc_exe.c_str(), &running) != 0 || stat(path.c_str(), &installed) != 0) {
+        PLOGE("cannot stat supervisor executable for pid %d", process.pid);
+        return ExecutableState::Unknown;
+    }
+    if (!S_ISREG(running.st_mode) || !S_ISREG(installed.st_mode)) {
+        LOGE("supervisor executable is not a regular file for pid %d", process.pid);
+        return ExecutableState::Unknown;
+    }
+    return running.st_dev == installed.st_dev && running.st_ino == installed.st_ino
+               ? ExecutableState::Same
+               : ExecutableState::Changed;
+}
+
+// A soft reboot can restart service.sh without terminating the previous
+// supervisor. Replace it only when the installed executable has changed.
+int AcquireSupervisorLock(int fd, const std::string& module) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+        return 0;
+    if (errno != EWOULDBLOCK)
+        return 1;
+
+    bool takeover = false;
+    auto next_log = Clock::now() + kTakeoverLogInterval;
+    const auto unknown_owner_deadline = Clock::now() + kStopTimeout;
+    while (!stopping) {
+        std::vector<Process> processes;
+        if (!FindProcesses({{module + "/bin/sui_supervisor", 0}}, processes)) {
+            LOGE("cannot inspect running supervisors while lock is occupied");
+            return 1;
+        }
+        for (const auto& process : processes) {
+            // Other applets use the same executable name but do not own this lock.
+            if (process.pid == getpid() || !SameProcess(process) || !IsSupervisor(process, module))
+                continue;
+            switch (InspectSupervisorExecutable(process, module)) {
+                case ExecutableState::Same:
+                    return 2;  // Another instance of this executable is running.
+                case ExecutableState::Unknown:
+                    // The process may have exited between /proc enumeration and
+                    // executable inspection; retry lock acquisition in that case.
+                    if (!SameProcess(process))
+                        break;
+                    return 1;  // Never claim success or signal an unverified process.
+                case ExecutableState::Changed:
+                    if (!takeover) {
+                        LOGI("updated supervisor detected; retiring previous instance");
+                        takeover = true;
+                    }
+                    SignalProcess(process, SIGTERM);
+                    break;
+            }
+        }
+
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            if (takeover)
+                LOGI("previous supervisor released lock; taking over");
+            return 0;
+        }
+        if (errno != EWOULDBLOCK)
+            return 1;
+        if (!takeover && Clock::now() >= unknown_owner_deadline) {
+            LOGE("supervisor lock is held without a verifiable owner");
+            return 1;
+        }
+        if (Clock::now() >= next_log) {
+            LOGW("waiting for %s supervisor to release lock", takeover ? "retiring" : "existing");
+            next_log = Clock::now() + kTakeoverLogInterval;
+        }
+        usleep(250000);
+    }
+    return 1;
+}
+
 int RunSupervisor(const std::string& module) {
     struct sigaction action{};
     action.sa_handler = OnSignal;
@@ -580,10 +712,13 @@ int RunSupervisor(const std::string& module) {
     ScopedFd lock(OpenSupervisorLock());
     if (lock.get() < 0)
         return 1;
-    if (flock(lock.get(), LOCK_EX | LOCK_NB) != 0)
-        return errno == EWOULDBLOCK ? 0 : 1;
-    if (stopping || access((module + "/remove").c_str(), F_OK) == 0)
-        return 0;
+    int lock_result = AcquireSupervisorLock(lock.get(), module);
+    if (lock_result != 0)
+        return lock_result == 2 ? 0 : 1;
+    if (stopping) {
+        // A previous supervisor may have died while leaving a server pair behind.
+        return StopNamedPair() ? 0 : 1;
+    }
 
     // Current-boot DEX paths are owned by system_server; remove only verified old ones.
     sui::legacy::PruneStaleDexRuntimes();
@@ -600,16 +735,68 @@ int RunSupervisor(const std::string& module) {
     auto next_start = Clock::now();
     auto next_pair_check = Clock::now();
     auto next_log = Clock::now() + std::chrono::seconds(30);
+    auto next_injection_log = Clock::now();
     unsigned backoff = 1;
+    bool paused = ModulePaused(module);
+    bool injection_ready = false;
     LOGI("supervisor started for %s", module.c_str());
+    if (paused) {
+        LOGI("Sui module inactive; retaining supervisor without servers");
+        if (!StopNamedPair())
+            LOGW("could not stop residual Sui servers while inactive");
+    }
     while (!stopping || pair.pid > 0) {
         if (stopping) {
             // Keep the supervisor lock while the owned group drains. --stop may
             // time out, but no replacement supervisor can start meanwhile.
+            CancelMetadataRefresh(module, refresh);
             StopOwnedPair(pair);
             if (pair.pid > 0)
                 sleep(1);
             continue;
+        }
+        const bool now_paused = ModulePaused(module);
+        if (now_paused != paused) {
+            paused = now_paused;
+            if (paused) {
+                LOGI("Sui module disabled or pending removal; pausing servers");
+                pending_restarts.clear();
+            } else {
+                LOGI("Sui module enabled or removal cancelled; resuming servers");
+                next_start = Clock::now();
+                next_refresh = Clock::now();
+                backoff = 1;
+            }
+        }
+        if (paused) {
+            // Keep the lock and finish draining our children. Removing both
+            // markers restarts the pair without another service.sh event.
+            CancelMetadataRefresh(module, refresh);
+            StopOwnedPair(pair);
+            sleep(1);
+            continue;
+        }
+        if (!CurrentSystemServerZygiskPresent()) {
+            if (injection_ready) {
+                LOGW("current system_server has no matching Zygisk record; stopping Sui servers");
+                injection_ready = false;
+                pending_restarts.clear();
+            }
+            CancelMetadataRefresh(module, refresh);
+            StopOwnedPair(pair);
+            if (Clock::now() >= next_injection_log) {
+                LOGW("waiting for Zygisk injection in current system_server; not starting servers");
+                next_injection_log = Clock::now() + std::chrono::seconds(30);
+            }
+            sleep(1);
+            continue;
+        }
+        if (!injection_ready) {
+            LOGI("current system_server Zygisk handoff confirmed; enabling Sui servers");
+            injection_ready = true;
+            next_refresh = Clock::now();
+            next_start = Clock::now();
+            backoff = 1;
         }
         if (PollMetadataRefresh(module, refresh, ui, settings, pending_restarts, pair))
             next_refresh =
@@ -662,18 +849,9 @@ int RunSupervisor(const std::string& module) {
         if (!stopping)
             sleep(1);
     }
-    KillAndReapChild(refresh.pid);
+    CancelMetadataRefresh(module, refresh);
     KillAndReapChild(collector);
     return 0;
-}
-
-bool IsSupervisor(const Process& process, const std::string& module) {
-    // Exclude --stop/--status and other applet invocations sharing argv[0].
-    std::string expected = module + "/bin/sui_supervisor";
-    expected.push_back('\0');
-    expected += module;
-    expected.push_back('\0');
-    return ReadFile("/proc/" + std::to_string(process.pid) + "/cmdline") == expected;
 }
 
 bool WaitForLock(int fd, const std::function<void()>& on_wait = {}) {
@@ -731,7 +909,7 @@ int run_sui_supervisor_main(int argc, char** argv) {
     if (module.empty() || module[0] != '/')
         return 1;
     if (argc == 3 && strcmp(argv[2], "--status") == 0)
-        return PairAlive() ? 0 : 1;
+        return PairAlive() && CurrentSystemServerZygiskPresent() ? 0 : 1;
     if (argc == 3 && strcmp(argv[2], "--prune-legacy-all") == 0) {
         sui::legacy::PruneStaleDexRuntimes(true);
         return 0;

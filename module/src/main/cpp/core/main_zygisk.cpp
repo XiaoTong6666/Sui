@@ -20,6 +20,8 @@
 #include <memory>
 #include <mutex>
 #include <algorithm>
+#include <string>
+#include <sys/stat.h>
 #include <socket.h>
 #include <sys/system_properties.h>
 #include "system_server.h"
@@ -150,6 +152,7 @@ class ZygiskModule : public zygisk::ModuleBase {
 
         if (is_system_server) {
             write_int(companion, 1);
+            write_int(companion, getpid());
             whoami = Identity::SYSTEM_SERVER;
         } else {
             write_int(companion, 0);
@@ -192,6 +195,36 @@ struct AppIdentity {
 
 static AppIdentity manager, settings;
 static std::mutex identity_mutex;
+
+static bool RecordSystemServerInjection(pid_t pid) {
+    if (pid <= 0)
+        return false;
+    std::string boot_id = read_small_file("/proc/sys/kernel/random/boot_id");
+    while (!boot_id.empty() && (boot_id.back() == '\n' || boot_id.back() == '\r'))
+        boot_id.pop_back();
+    const std::string start_time = read_proc_start_time(pid);
+    if (boot_id.empty() || start_time.empty())
+        return false;
+
+    const std::string path = SYSTEM_SERVER_ZYGISK_MARKER;
+    const std::string temporary = path + "." + std::to_string(pid);
+    int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        PLOGE("cannot open injection marker");
+        return false;
+    }
+    const std::string content = boot_id + "\n" + std::to_string(pid) + "\n" + start_time + "\n";
+    const bool written =
+        fchmod(fd, 0600) == 0 && write_full(fd, content.data(), content.size()) == 0;
+    close(fd);
+    if (!written || rename(temporary.c_str(), path.c_str()) != 0) {
+        PLOGE("cannot update injection marker");
+        unlink(temporary.c_str());
+        return false;
+    }
+    LOGI("system_server %d Zygisk specialization observed; recorded process identity", pid);
+    return true;
+}
 
 static bool ReadLine(const uint8_t* bytes, size_t size, size_t& offset, char* value,
                      size_t value_size) {
@@ -363,7 +396,9 @@ static void CompanionEntry(int socket) {
     Identity whoami;
 
     int is_system_server = read_int(socket) == 1;
+    pid_t system_server_pid = -1;
     if (is_system_server != 0) {
+        system_server_pid = read_int(socket);
         whoami = Identity::SYSTEM_SERVER;
     } else {
         int uid = read_int(socket);
@@ -385,8 +420,14 @@ static void CompanionEntry(int socket) {
     }
 
     if (whoami != Identity::IGNORE) {
-        send_fd(socket, dex_mem_fd);
-        write_int(socket, dex_size);
+        // Only publish the marker after the root companion has successfully
+        // provided the DEX handle during preServerSpecialize. The system_server
+        // socket cannot be relied on after process specialization.
+        const int size = static_cast<int>(dex_size);
+        const bool sent =
+            send_fd(socket, dex_mem_fd) >= 0 && write_full(socket, &size, sizeof(size)) == 0;
+        if (sent && is_system_server && system_server_pid > 0)
+            RecordSystemServerInjection(system_server_pid);
     }
 
     close(socket);

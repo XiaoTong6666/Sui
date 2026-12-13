@@ -17,6 +17,7 @@
  * Copyright (c) 2021-2026 Sui Contributors
  */
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <sys/types.h>
@@ -28,6 +29,42 @@
 #include <cstdlib>
 #include <dirent.h>
 #include "misc.h"
+
+std::string read_small_file(const std::string& path, size_t limit) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return {};
+    std::string result;
+    char buffer[512];
+    while (result.size() < limit) {
+        ssize_t n = read_eintr(fd, buffer, std::min(limit - result.size(), sizeof(buffer)));
+        if (n <= 0)
+            break;
+        result.append(buffer, static_cast<size_t>(n));
+    }
+    close(fd);
+    return result;
+}
+
+std::string read_proc_start_time(pid_t pid) {
+    const std::string stat = read_small_file("/proc/" + std::to_string(pid) + "/stat");
+    const size_t paren = stat.rfind(')');
+    if (paren == std::string::npos)
+        return {};
+    size_t begin = paren + 1;
+    for (int field = 3; field <= 22; ++field) {
+        begin = stat.find_first_not_of(' ', begin);
+        if (begin == std::string::npos)
+            return {};
+        const size_t end = stat.find(' ', begin);
+        if (field == 22)
+            return stat.substr(begin, end - begin);
+        if (end == std::string::npos)
+            return {};
+        begin = end;
+    }
+    return {};
+}
 
 int mkdirs(const char* pathname, mode_t mode) {
     char* path = strdup(pathname);
