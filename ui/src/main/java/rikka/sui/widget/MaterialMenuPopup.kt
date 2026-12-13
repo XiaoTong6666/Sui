@@ -186,6 +186,13 @@ fun PopupMenu.showMaterialMenu(anchor: View, endInsetDp: Int = 0, onDismiss: () 
         )
     }
 
+    // The dropdown placement needs the measured height to move above the anchor when it cannot fit below.
+    card.measure(
+        View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+    )
+    popup.height = card.measuredHeight
+
     // Match the MIUIX overflow menu's 20dp end inset, including in RTL.
     val endInset = dp(endInsetDp.toFloat())
     val xOffset = if (anchor.layoutDirection == View.LAYOUT_DIRECTION_RTL) endInset else -endInset
