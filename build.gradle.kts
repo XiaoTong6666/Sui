@@ -55,7 +55,11 @@ fun propertyString(name: String): String = providers.gradleProperty(name).get()
 fun propertyInt(name: String): Int = propertyString(name).toInt()
 
 fun ApplicationExtension.configureAndroidAppDefaults() {
-    compileSdk = androidCompileSdk
+    compileSdk {
+        version = release(androidCompileSdk) {
+            minorApiLevel = androidCompileSdkMinor
+        }
+    }
     buildToolsVersion = androidBuildToolsVersion
     ndkVersion = androidNdkVersion
 
@@ -74,7 +78,11 @@ fun ApplicationExtension.configureAndroidAppDefaults() {
 }
 
 fun LibraryExtension.configureAndroidLibraryDefaults() {
-    compileSdk = androidCompileSdk
+    compileSdk {
+        version = release(androidCompileSdk) {
+            minorApiLevel = androidCompileSdkMinor
+        }
+    }
     buildToolsVersion = androidBuildToolsVersion
     ndkVersion = androidNdkVersion
 
@@ -100,6 +108,7 @@ allprojects {
 }
 
 val androidCompileSdk = propertyInt("android.compileSdk")
+val androidCompileSdkMinor = propertyInt("android.compileSdkMinor")
 val androidTargetSdk = propertyInt("android.targetSdk")
 val androidBuildToolsVersion = propertyString("android.buildToolsVersion")
 val androidNdkVersion = propertyString("android.ndkVersion")
