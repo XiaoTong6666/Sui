@@ -23,10 +23,16 @@ import static rikka.sui.server.ServerConstants.LOGGER;
 
 import android.annotation.SuppressLint;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.IPackageManager;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInfoHidden;
 import android.content.pm.PackageManager;
+import android.content.pm.UserInfo;
 import android.os.Build;
+import android.os.IBinder;
+import android.os.IUserManager;
+import android.os.RemoteException;
+import android.os.ServiceManager;
 import android.util.ArrayMap;
 import dev.rikka.tools.refine.Refine;
 import java.io.File;
@@ -48,13 +54,12 @@ public class AppListBuilder {
     @SuppressWarnings("unchecked")
     private static List<PackageInfo> getInstalledPackagesFallback(long flags, int user) {
         try {
-            Class<?> appGlobalsClass = Class.forName("android.app.AppGlobals");
-            Method getPackageManager = appGlobalsClass.getDeclaredMethod("getPackageManager");
-            Object packageManager = getPackageManager.invoke(null);
-            if (packageManager == null) {
-                LOGGER.w("AppListBuilder: AppGlobals.getPackageManager() returned null for user %d", user);
+            IBinder binder = ServiceManager.getService("package");
+            if (binder == null || !binder.isBinderAlive()) {
+                LOGGER.w("AppListBuilder: package service unavailable for user %d", user);
                 return Collections.emptyList();
             }
+            Object packageManager = IPackageManager.Stub.asInterface(binder);
 
             String[] candidates = {"getInstalledPackagesAsUser", "getInstalledPackages"};
 
@@ -65,7 +70,9 @@ public class AppListBuilder {
                     if (result instanceof android.content.pm.ParceledListSlice) {
                         List<PackageInfo> list = ((android.content.pm.ParceledListSlice<PackageInfo>) result).getList();
                         if (list != null) {
-                            LOGGER.i("AppListBuilder: using AppGlobals.%s(long,int) fallback for user %d", name, user);
+                            LOGGER.i(
+                                    "AppListBuilder: using package service %s(long,int) fallback for user %d",
+                                    name, user);
                             return list;
                         }
                     }
@@ -78,7 +85,9 @@ public class AppListBuilder {
                     if (result instanceof android.content.pm.ParceledListSlice) {
                         List<PackageInfo> list = ((android.content.pm.ParceledListSlice<PackageInfo>) result).getList();
                         if (list != null) {
-                            LOGGER.i("AppListBuilder: using AppGlobals.%s(int,int) fallback for user %d", name, user);
+                            LOGGER.i(
+                                    "AppListBuilder: using package service %s(int,int) fallback for user %d",
+                                    name, user);
                             return list;
                         }
                     }
@@ -86,9 +95,9 @@ public class AppListBuilder {
                 }
             }
 
-            LOGGER.w("AppListBuilder: no compatible AppGlobals package query method found for user %d", user);
+            LOGGER.w("AppListBuilder: no compatible package query method found for user %d", user);
         } catch (Throwable e) {
-            LOGGER.w(e, "AppListBuilder: AppGlobals package query fallback failed for user %d", user);
+            LOGGER.w(e, "AppListBuilder: package service query fallback failed for user %d", user);
         }
         return Collections.emptyList();
     }
@@ -107,7 +116,22 @@ public class AppListBuilder {
         int defaultPermissionFlags = configManager.getDefaultPermissionFlags();
         List<Integer> users = new ArrayList<>();
         if (userId == -1) {
-            users.addAll(UserManagerApis.getUserIdsNoThrow());
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                IBinder binder = ServiceManager.getService("user");
+                if (binder != null && binder.isBinderAlive()) {
+                    try {
+                        for (UserInfo user :
+                                IUserManager.Stub.asInterface(binder).getUsers(true)) {
+                            users.add(user.id);
+                        }
+                    } catch (NoSuchMethodError | RemoteException e) {
+                        LOGGER.w(e, "AppListBuilder: failed to query users with current API");
+                    }
+                }
+            }
+            if (users.isEmpty()) {
+                users.addAll(UserManagerApis.getUserIdsNoThrow());
+            }
         } else {
             users.add(userId);
         }
@@ -117,12 +141,16 @@ public class AppListBuilder {
         int installedBaseFlags = 0x00002000 /*MATCH_UNINSTALLED_PACKAGES*/ | PackageManager.GET_PERMISSIONS;
 
         for (int user : users) {
-            List<PackageInfo> packages = PackageManagerApis.getInstalledPackagesNoThrow(installedBaseFlags, user);
-            if (packages.isEmpty()) {
-                LOGGER.w(
-                        "AppListBuilder: PackageManagerApis.getInstalledPackagesNoThrow returned 0 packages for user %d",
-                        user);
+            List<PackageInfo> packages;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+                // HiddenApi 4.4.0 uses the pre-Android 17 package list return type.
                 packages = getInstalledPackagesFallback(installedBaseFlags, user);
+            } else {
+                packages = PackageManagerApis.getInstalledPackagesNoThrow(installedBaseFlags, user);
+                if (packages.isEmpty()) {
+                    LOGGER.w("AppListBuilder: package query returned 0 packages for user %d", user);
+                    packages = getInstalledPackagesFallback(installedBaseFlags, user);
+                }
             }
 
             for (PackageInfo pi : packages) {
