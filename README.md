@@ -2,12 +2,13 @@
 
 - **Version:** `v13.5.4.3`
 - **VersionCode:** `609`
-- **Commit:** [`cd2e84f`](https://github.com/XiaoTong6666/Sui/commit/cd2e84f69e11d8d8157c3acee3ad51ab18fc2c6d)
-- **Build time:** `2m 03s`
-- **SHA256:** `81ab274195e17777d8f8bdc6ef995c9250421320e25965284a307835168bf5be`
+- **Commit:** [`8e2916f`](https://github.com/XiaoTong6666/Sui/commit/8e2916f2691e3c347aafbd20d2abebce8780ad06)
+- **Build time:** `1m 06s`
+- **SHA256:** `3e4345f669e217b2028a2f2c05b0c8766988efcb469138ead2db6fb0c222d620`
 
 ## Message
 
 ```text
 build(deps): update Shizuku-API submodule, Meow (#160)
+
 ```
