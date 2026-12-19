@@ -40,6 +40,7 @@ public class Starter {
     }
 
     public static void main(String[] args) {
+        LOGGER.i("Starter.main pid=%d uid=%d", android.os.Process.myPid(), android.os.Process.myUid());
         Thread.UncaughtExceptionHandler existingHandler = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
             LOGGER.e(e, "Uncaught exception on thread %s", t.getName());

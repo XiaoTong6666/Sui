@@ -98,7 +98,8 @@ void app_process(const char* dex_path, const char* files_path, const char* main_
     ARG_END(argv)
 
     if (log_exec) {
-        LOGI("exec app_process...");
+        LOGI("exec app_process name=%s pid=%d uid=%d main=%s", process_name, getpid(), getuid(),
+             main_class);
     }
     if (execvp((const char*)argv[0], argv)) {
         PLOGE("execvp %s", argv[0]);
