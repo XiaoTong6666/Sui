@@ -31,12 +31,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <initializer_list>
 #include <string>
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -231,13 +233,53 @@ struct ServerPair {
     bool stop_timeout_reported = false;
 };
 
-bool LeaderExited(pid_t pid) {
+enum class LeaderStatus { NoExitObserved, Exited, WaitError };
+
+struct LeaderObservation {
+    LeaderStatus state;
+    int error = 0;
+    int code = 0;
+    int status = 0;
+};
+
+LeaderObservation PollLeaderStatus(pid_t pid) {
     siginfo_t info{};
     int rc;
     do {
         rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
     } while (rc < 0 && errno == EINTR);
-    return rc < 0 || info.si_pid != 0;
+    if (rc < 0)
+        return {LeaderStatus::WaitError, errno};
+    if (info.si_pid != 0)
+        return {LeaderStatus::Exited, 0, info.si_code, info.si_status};
+    return {LeaderStatus::NoExitObserved};
+}
+
+void LogPairUnavailable(const ServerPair& pair, const LeaderObservation& leader, unsigned backoff) {
+    switch (leader.state) {
+        case LeaderStatus::Exited: {
+            const char* detail = "unclassified";
+            if (leader.code == CLD_EXITED)
+                detail = "exit code";
+            else if (leader.code == CLD_KILLED || leader.code == CLD_DUMPED)
+                detail = "signal";
+            LOGW(
+                "Sui process pair unavailable, retry in %us (leader pid=%d, si_code=%d, "
+                "si_status=%d [%s])",
+                backoff, pair.pid, leader.code, leader.status, detail);
+            break;
+        }
+        case LeaderStatus::WaitError:
+            LOGW(
+                "Sui process pair unavailable, retry in %us (waitid failed for leader pid=%d, "
+                "errno=%d)",
+                backoff, pair.pid, leader.error);
+            break;
+        case LeaderStatus::NoExitObserved:
+            LOGW("Sui process pair unavailable, retry in %us (%s), leader pid=%d", backoff,
+                 pair.running ? "pair liveness not confirmed" : "startup timeout", pair.pid);
+            break;
+    }
 }
 
 // Advance shutdown one tick at a time; retain the leader and block new launches
@@ -361,6 +403,9 @@ pid_t Spawn(const std::vector<std::string>& args, bool new_group = false) {
     argv.push_back(nullptr);
     int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (null_fd >= 0) {
+        // A closed standard descriptor may be reused by open(); dup2(fd, fd) preserves CLOEXEC.
+        if (null_fd <= STDERR_FILENO && fcntl(null_fd, F_SETFD, 0) < 0)
+            _exit(127);
         dup2(null_fd, STDIN_FILENO);
         dup2(null_fd, STDOUT_FILENO);
         dup2(null_fd, STDERR_FILENO);
@@ -604,6 +649,36 @@ bool IsSupervisor(const Process& process, const std::string& module) {
 
 enum class ExecutableState { Same, Changed, Unknown };
 
+bool HoldsSupervisorLock(const Process& process, const struct stat& lock) {
+    const std::string path = "/proc/" + std::to_string(process.pid) + "/fdinfo/";
+    DIR* dir = opendir(path.c_str());
+    if (!dir)
+        return false;
+    bool holds_lock = false;
+    while (const auto* entry = readdir(dir)) {
+        if (entry->d_name[0] == '.')
+            continue;
+        const std::string info = read_small_file(path + entry->d_name);
+        for (size_t pos = info.find("\nlock:"); pos != std::string::npos;
+             pos = info.find("\nlock:", pos + 1)) {
+            int owner;
+            unsigned device_major, device_minor;
+            unsigned long long inode;
+            if (sscanf(info.c_str() + pos + 1, "lock: %*u: FLOCK ADVISORY WRITE %d %x:%x:%llu",
+                       &owner, &device_major, &device_minor, &inode) == 4 &&
+                owner == process.pid && device_major == major(lock.st_dev) &&
+                device_minor == minor(lock.st_dev) && inode == lock.st_ino) {
+                holds_lock = true;
+                break;
+            }
+        }
+        if (holds_lock)
+            break;
+    }
+    closedir(dir);
+    return holds_lock;
+}
+
 ExecutableState InspectSupervisorExecutable(const Process& process, const std::string& module) {
     const std::string path = module + "/bin/sui";
     const std::string proc_exe = "/proc/" + std::to_string(process.pid) + "/exe";
@@ -647,9 +722,14 @@ int AcquireSupervisorLock(int fd, const std::string& module) {
     if (errno != EWOULDBLOCK)
         return 1;
 
+    struct stat lock{};
+    if (fstat(fd, &lock) != 0) {
+        PLOGE("cannot inspect supervisor lock");
+        return 1;
+    }
     bool takeover = false;
     auto next_log = Clock::now() + kTakeoverLogInterval;
-    const auto unknown_owner_deadline = Clock::now() + kStopTimeout;
+    const auto deadline = Clock::now() + kStopTimeout;
     while (!stopping) {
         std::vector<Process> processes;
         if (!FindProcesses({{module + "/bin/sui_supervisor", 0}}, processes)) {
@@ -657,18 +737,21 @@ int AcquireSupervisorLock(int fd, const std::string& module) {
             return 1;
         }
         for (const auto& process : processes) {
-            // Other applets use the same executable name but do not own this lock.
-            if (process.pid == getpid() || !SameProcess(process) || !IsSupervisor(process, module))
+            if (process.pid == getpid() || !IsSupervisor(process, module))
                 continue;
-            switch (InspectSupervisorExecutable(process, module)) {
+            // A matching invocation can be a waiter, and an inherited descriptor can
+            // still show its original acquirer's PID. Require both the descriptor's
+            // exact flock and its acquiring PID before trusting this instance.
+            if (!HoldsSupervisorLock(process, lock) || !SameProcess(process))
+                continue;
+            const auto state = InspectSupervisorExecutable(process, module);
+            if (!HoldsSupervisorLock(process, lock) || !SameProcess(process))
+                continue;
+            switch (state) {
                 case ExecutableState::Same:
-                    return 2;  // Another instance of this executable is running.
+                    return 2;
                 case ExecutableState::Unknown:
-                    // The process may have exited between /proc enumeration and
-                    // executable inspection; retry lock acquisition in that case.
-                    if (!SameProcess(process))
-                        break;
-                    return 1;  // Never claim success or signal an unverified process.
+                    return 1;
                 case ExecutableState::Changed:
                     if (!takeover) {
                         LOGI("updated supervisor detected; retiring previous instance");
@@ -686,8 +769,9 @@ int AcquireSupervisorLock(int fd, const std::string& module) {
         }
         if (errno != EWOULDBLOCK)
             return 1;
-        if (!takeover && Clock::now() >= unknown_owner_deadline) {
-            LOGE("supervisor lock is held without a verifiable owner");
+        if (Clock::now() >= deadline) {
+            LOGE("%s", takeover ? "retiring supervisor did not release its lock"
+                                : "supervisor lock is held without a verifiable owner");
             return 1;
         }
         if (Clock::now() >= next_log) {
@@ -811,16 +895,17 @@ int RunSupervisor(const std::string& module) {
         if (pair.stop_started != Clock::time_point{}) {
             StopOwnedPair(pair);
         } else if (pair.pid > 0 && Clock::now() >= next_pair_check) {
-            bool exited = LeaderExited(pair.pid);
-            if (!exited && PairAlive(pair.pid)) {
+            const auto leader = PollLeaderStatus(pair.pid);
+            const bool leader_unavailable = leader.state != LeaderStatus::NoExitObserved;
+            if (!leader_unavailable && PairAlive(pair.pid)) {
                 if (!pair.running)
                     LOGI(
                         "Sui process pair is running (Binder readiness is managed by the servers)");
                 pair.running = true;
                 backoff = 1;
-            } else if (pair.running || exited ||
+            } else if (pair.running || leader_unavailable ||
                        Clock::now() - pair.started >= kPairStartupTimeout) {
-                LOGW("Sui process pair unavailable, retry in %us", backoff);
+                LogPairUnavailable(pair, leader, backoff);
                 StopOwnedPair(pair);
                 next_start = Clock::now() + std::chrono::seconds(backoff);
                 backoff = std::min(backoff * 2, 60u);
