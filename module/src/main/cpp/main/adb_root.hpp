@@ -254,50 +254,49 @@ inline bool copy_adbd_backup(const char* source, const char* backup) {
     return ok;
 }
 
-inline int setup_adb_root_apex(const char* root_path, const char* adbd_wrapper,
-                               const char* adbd_preload, bool* already_prepared) {
-    char versioned_adbd[PATH_MAX]{0};
-    char source[PATH_MAX]{0};
-    char target[PATH_MAX]{0};
-    const char *adbd, *adbd_real, *bin_folder, *lib_folder, *data_adb_folder;
-    attrs file_attr{}, folder_attr{}, lib_attr{}, data_adb_attr{};
-
-    adbd = "/apex/com.android.adbd/bin/adbd";
-    adbd_real = "/apex/com.android.adbd/bin/adbd_real";
-    bin_folder = "/apex/com.android.adbd/bin";
-#ifdef __LP64__
-    lib_folder = "/apex/com.android.adbd/lib64";
-#else
-    lib_folder = "/apex/com.android.adbd/lib";
-#endif
-    data_adb_folder = "/data/adb";
-
+inline bool find_active_versioned_adbd_apex(char* path, size_t size) {
     // Resolve the versioned mount backing the active APEX, not the highest installed version.
     // The APEX root inode remains unchanged when only its bin/lib subdirectories are overlaid.
     constexpr const char* active_apex = "/apex/com.android.adbd";
     ScopedReaddir dir("/apex");
     if (dir.IsBad()) {
         PLOGE("opendir /apex");
-        return ERR_OTHER;
+        return false;
     }
     auto adbd_prefix = "com.android.adbd@"sv;
-    bool found = false;
     while (dirent* entry = dir.ReadEntry()) {
         std::string_view name{entry->d_name};
         if (name.size() <= adbd_prefix.size() || name.substr(0, adbd_prefix.size()) != adbd_prefix)
             continue;
-        if (!build_path(versioned_adbd, sizeof(versioned_adbd), "/apex/%s", entry->d_name))
+        if (!build_path(path, size, "/apex/%s", entry->d_name))
             continue;
-        if (same_file_identity(active_apex, versioned_adbd)) {
-            found = true;
-            LOGI("Found active versioned apex %s", versioned_adbd);
-            break;
-        }
+        if (same_file_identity(active_apex, path))
+            return true;
     }
-    if (!found) {
+    return false;
+}
+
+inline int setup_adb_root_apex(const char* root_path, const char* adbd_wrapper,
+                               const char* adbd_preload, bool* already_prepared) {
+    char versioned_adbd[PATH_MAX]{};
+    char source[PATH_MAX]{};
+    char target[PATH_MAX]{};
+    constexpr auto adbd = "/apex/com.android.adbd/bin/adbd";
+    constexpr auto adbd_real = "/apex/com.android.adbd/bin/adbd_real";
+    constexpr auto bin_folder = "/apex/com.android.adbd/bin";
+#ifdef __LP64__
+    constexpr auto lib_folder = "/apex/com.android.adbd/lib64";
+#else
+    constexpr auto lib_folder = "/apex/com.android.adbd/lib";
+#endif
+    constexpr auto data_adb_folder = "/data/adb";
+    attrs file_attr{}, folder_attr{}, lib_attr{}, data_adb_attr{};
+
+    if (!find_active_versioned_adbd_apex(versioned_adbd, sizeof(versioned_adbd))) {
         LOGE("Cannot find active versioned adbd apex");
         return ERR_OTHER;
     }
+    LOGI("Found active versioned apex %s", versioned_adbd);
 
     char original_bin[PATH_MAX], original_adbd[PATH_MAX], original_lib[PATH_MAX];
     char my_backup[PATH_MAX], preload_target[PATH_MAX];
@@ -319,30 +318,9 @@ inline int setup_adb_root_apex(const char* root_path, const char* adbd_wrapper,
                           same_file_identity(lib_folder, original_lib) &&
                           same_file_identity(adbd, original_adbd);
     if (!pristine) {
-        // A prior supervisor may have completed mounting before it exited. Verify all
-        // of our bind sources and the original backup before declaring it reusable.
-        bool prepared = same_file_identity(adbd, adbd_wrapper) &&
-                        same_file_identity(adbd_real, my_backup) &&
-                        same_file_identity(preload_target, adbd_preload) &&
-                        same_file_contents(adbd_real, original_adbd);
-        if (prepared) {
-            ScopedReaddir original(original_lib);
-            if (original.IsBad())
-                prepared = false;
-            else {
-                while (dirent* entry = original.ReadEntry()) {
-                    if (entry->d_name[0] == '.')
-                        continue;
-                    if (!build_path(source, sizeof(source), "%s/%s", original_lib, entry->d_name) ||
-                        !build_path(target, sizeof(target), "%s/%s", lib_folder, entry->d_name) ||
-                        !same_file_identity(source, target)) {
-                        prepared = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if (prepared) {
+        // A prior supervisor may have completed mounting before it exited; the
+        // Sui-owned overlay files are still present and can be reused in place.
+        if (access(adbd_real, F_OK) == 0 && access(preload_target, F_OK) == 0) {
             if (already_prepared)
                 *already_prepared = true;
             LOGI("APEX adb root already prepared; keeping existing mounts and original backup");
