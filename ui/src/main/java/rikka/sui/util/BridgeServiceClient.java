@@ -19,10 +19,12 @@
 
 package rikka.sui.util;
 
+import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.ServiceManager;
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.util.Collections;
 import java.util.List;
@@ -30,6 +32,7 @@ import moe.shizuku.server.IShizukuService;
 import rikka.parcelablelist.ParcelableListSlice;
 import rikka.shizuku.ShizukuApiConstants;
 import rikka.sui.model.AppInfo;
+import rikka.sui.server.AdbRootConstants;
 
 public class BridgeServiceClient {
 
@@ -39,7 +42,6 @@ public class BridgeServiceClient {
     public static final int FLAG_MONET_DISABLED = 1 << 1;
     public static final int FLAG_LEGACY_SHIZUKU_BINDER_COMPAT = 1 << 2;
     public static final int FLAG_KSU_NO_ESCAPE = 1 << 3;
-    public static final int FLAG_ADB_ROOT_ONCE = 1 << 4;
     public static final int FLAG_ADB_ROOT_ALWAYS = 1 << 5;
     public static final int FLAG_UI_MATERIAL = 1 << 6;
     public static final int FLAG_MATERIAL_DYNAMIC_DISABLED = 1 << 7;
@@ -137,6 +139,109 @@ public class BridgeServiceClient {
         } catch (Throwable e) {
             Log.e(TAG, "Failed to update masked global settings", e);
             return false;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    public interface AdbRootApplyCallback {
+        void onApplied(boolean applied);
+    }
+
+    public enum AdbRootSaveResult {
+        SAVE_FAILED,
+        SAVED_ONLY,
+        APPLY_PENDING,
+        ALREADY_ACTIVE,
+        LEGACY_REBOOT,
+    }
+
+    private static Binder createApplyCallback(AdbRootApplyCallback onApplied) {
+        return new Binder() {
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                if (code != IBinder.FIRST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
+                data.enforceInterface(AdbRootConstants.ADB_ROOT_RESULT_DESCRIPTOR);
+                onApplied.onApplied(data.readInt() != 0);
+                return true;
+            }
+        };
+    }
+
+    /** APPLY_PENDING: the result will follow on Binder; LEGACY_REBOOT: applies after reboot. */
+    @NonNull public static AdbRootSaveResult setAdbRootEnabled(boolean enabled, AdbRootApplyCallback onApplied) {
+        IShizukuService s = getService();
+        if (s == null) return AdbRootSaveResult.SAVE_FAILED;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(ShizukuApiConstants.BINDER_DESCRIPTOR);
+            data.writeInt(enabled ? 1 : 0);
+            data.writeStrongBinder(createApplyCallback(onApplied));
+            if (!s.asBinder().transact(AdbRootConstants.BINDER_TRANSACTION_setAdbRootEnabled, data, reply, 0)) {
+                return updateGlobalSettings(FLAG_ADB_ROOT_ALWAYS, enabled ? FLAG_ADB_ROOT_ALWAYS : 0)
+                        ? AdbRootSaveResult.LEGACY_REBOOT
+                        : AdbRootSaveResult.SAVE_FAILED;
+            }
+            reply.readException();
+            return reply.readInt() != 0 ? AdbRootSaveResult.APPLY_PENDING : AdbRootSaveResult.ALREADY_ACTIVE;
+        } catch (Throwable e) {
+            Log.e(TAG, "Failed to save ADB Root via Binder", e);
+            return AdbRootSaveResult.SAVE_FAILED;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    @NonNull public static AdbRootSaveResult setAdbRootZnInjection(boolean enabled, AdbRootApplyCallback onApplied) {
+        IShizukuService s = getService();
+        if (s == null) return AdbRootSaveResult.SAVE_FAILED;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(ShizukuApiConstants.BINDER_DESCRIPTOR);
+            data.writeInt(enabled ? 1 : 0);
+            data.writeStrongBinder(createApplyCallback(onApplied));
+            if (!s.asBinder().transact(AdbRootConstants.BINDER_TRANSACTION_setAdbRootZnInjection, data, reply, 0)) {
+                return updateGlobalSettings(FLAG_ADB_ROOT_ZN_INJECTION, enabled ? FLAG_ADB_ROOT_ZN_INJECTION : 0)
+                        ? AdbRootSaveResult.LEGACY_REBOOT
+                        : AdbRootSaveResult.SAVE_FAILED;
+            }
+            reply.readException();
+            return reply.readInt() != 0 ? AdbRootSaveResult.APPLY_PENDING : AdbRootSaveResult.SAVED_ONLY;
+        } catch (Throwable e) {
+            Log.e(TAG, "Failed to save ADB Root backend via Binder", e);
+            return AdbRootSaveResult.SAVE_FAILED;
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
+    }
+
+    public static final int ADB_ROOT_CONFIRMED_UNKNOWN = -1;
+
+    /**
+     * Current confirmed ADB Root state: 0 off, 1 on. UNKNOWN (-1) means there is no
+     * current confirmation, including when the query fails or the server does not support it.
+     */
+    public static int getAdbRootConfirmedEnabled() {
+        IShizukuService s = getService();
+        if (s == null) return ADB_ROOT_CONFIRMED_UNKNOWN;
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(ShizukuApiConstants.BINDER_DESCRIPTOR);
+            if (!s.asBinder()
+                    .transact(AdbRootConstants.BINDER_TRANSACTION_getAdbRootConfirmedEnabled, data, reply, 0)) {
+                return ADB_ROOT_CONFIRMED_UNKNOWN;
+            }
+            reply.readException();
+            return reply.readInt();
+        } catch (Throwable e) {
+            Log.e(TAG, "Failed to read ADB Root state via Binder", e);
+            return ADB_ROOT_CONFIRMED_UNKNOWN;
         } finally {
             data.recycle();
             reply.recycle();

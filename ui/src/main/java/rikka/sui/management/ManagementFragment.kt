@@ -326,6 +326,33 @@ class ManagementFragment : AppFragment() {
                 else -> {}
             }
         }
+        viewModel.adbRootState.observe(viewLifecycleOwner) { state ->
+            val message = when (val feedback = state.feedback ?: return@observe) {
+                AdbRootController.Feedback.Saved -> R.string.toast_adb_root_saved
+
+                AdbRootController.Feedback.Unconfirmed -> R.string.toast_adb_root_unconfirmed
+
+                AdbRootController.Feedback.Applied -> R.string.toast_adb_root_applied
+
+                is AdbRootController.Feedback.NotApplied ->
+                    if (feedback.enabled) {
+                        R.string.toast_adb_root_not_applied
+                    } else {
+                        R.string.toast_adb_root_off_not_applied
+                    }
+
+                AdbRootController.Feedback.SaveFailed -> R.string.toast_adb_root_failed
+
+                AdbRootController.Feedback.RebootRequired -> R.string.toast_restart_device
+            }
+            try {
+                // The host application does not share Sui's resource table.
+                Toast.makeText(requireContext().applicationContext, getString(message), Toast.LENGTH_SHORT).show()
+            } catch (e: RuntimeException) {
+                Log.e("ManagementFragment", "Failed to show ADB Root feedback", e)
+            }
+            viewModel.consumeAdbRootFeedback(state.feedbackSeq)
+        }
         if (savedInstanceState == null) {
             viewModel.reload(requireContext())
         }
@@ -452,7 +479,7 @@ class ManagementFragment : AppFragment() {
         val adbRootItem = popupMenu.menu.findItem(R.id.action_adb_root)
         adbRootItem?.title?.let { title ->
             val plainTitle = title.toString()
-            adbRootItem.title = if (viewModel.adbRootMode != ManagementViewModel.ADB_ROOT_OFF) {
+            adbRootItem.title = if (viewModel.isAdbRootEnabled == true) {
                 val ssb = SpannableString(plainTitle)
                 ssb.setSpan(
                     ForegroundColorSpan(highlightColor),
@@ -640,13 +667,10 @@ class ManagementFragment : AppFragment() {
         }
         if (!materialUi) MiuixPopupDimOverlay.show(requireActivity())
 
-        popupMenu.menu.findItem(R.id.adb_root_zn_injection)?.isChecked =
-            viewModel.isAdbRootZnInjectionEnabled
-        when (viewModel.adbRootMode) {
-            ManagementViewModel.ADB_ROOT_ONCE -> popupMenu.menu.findItem(R.id.adb_root_once)?.isChecked = true
-            ManagementViewModel.ADB_ROOT_ALWAYS -> popupMenu.menu.findItem(R.id.adb_root_always)?.isChecked = true
-            else -> popupMenu.menu.findItem(R.id.adb_root_off)?.isChecked = true
-        }
+        val confirmed = viewModel.isAdbRootEnabled
+        popupMenu.menu.findItem(R.id.adb_root_zn_injection)?.isChecked = viewModel.isAdbRootZnInjectionEnabled
+        popupMenu.menu.findItem(R.id.adb_root_always)?.isChecked = confirmed == true
+        popupMenu.menu.findItem(R.id.adb_root_off)?.isChecked = confirmed == false
 
         val highlightColor = if (materialUi) {
             requireContext().theme.resolveColor(R.attr.colorPrimary)
@@ -654,8 +678,10 @@ class ManagementFragment : AppFragment() {
             MiuixTonalColors.primaryForTheme(requireContext())
         }
         val menu = popupMenu.menu
+        val busy = viewModel.isAdbRootBusy
         for (i in 0 until menu.size) {
             val item = menu[i]
+            item.isEnabled = !busy
             if (item.isChecked) {
                 val title = item.title?.toString() ?: continue
                 val spannableTitle = SpannableString(title)
@@ -671,30 +697,11 @@ class ManagementFragment : AppFragment() {
 
         popupMenu.setOnMenuItemClickListener { item ->
             if (!menuLifecycle.canHandleMenu(anchorView)) return@setOnMenuItemClickListener false
-            if (item.itemId == R.id.adb_root_zn_injection) {
-                val context = requireContext()
-                viewModel.toggleAdbRootZnInjection { success ->
-                    Toast.makeText(
-                        context,
-                        if (success) R.string.toast_restart_device else R.string.toast_adb_root_failed,
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
-                return@setOnMenuItemClickListener true
-            }
-            val mode = when (item.itemId) {
-                R.id.adb_root_once -> ManagementViewModel.ADB_ROOT_ONCE
-                R.id.adb_root_always -> ManagementViewModel.ADB_ROOT_ALWAYS
-                R.id.adb_root_off -> ManagementViewModel.ADB_ROOT_OFF
+            when (item.itemId) {
+                R.id.adb_root_zn_injection -> viewModel.toggleAdbRootZnInjection()
+                R.id.adb_root_always -> viewModel.setAdbRootEnabled(true)
+                R.id.adb_root_off -> viewModel.setAdbRootEnabled(false)
                 else -> return@setOnMenuItemClickListener false
-            }
-            val context = requireContext()
-            viewModel.setAdbRootMode(mode) { success ->
-                Toast.makeText(
-                    context,
-                    if (success) R.string.toast_restart_device else R.string.toast_adb_root_failed,
-                    Toast.LENGTH_SHORT,
-                ).show()
             }
             true
         }

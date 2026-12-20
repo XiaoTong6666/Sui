@@ -63,7 +63,7 @@ Sui 需要一个兼容的 root 环境。对于 Magisk，需要 Magisk 24.0+ 且�
 * **修改默认值**：设置没有显式 UID 权限规则的应用所继承的默认权限。默认值可以设为询问、root、shell、拒绝或隐藏。
 * **旧版 Shizuku 兼容**：可选兼容旧版 Shizuku 客户端通过显式 `REQUEST_BINDER` 广播请求 Binder 的方式。设备已经安装 Shizuku 时该兼容 Hook 不会接管请求，并且仍然复用 Sui 原有的权限路由与 Hide 行为。
 * **禁止 Shell 提权 (KSU)**：在受支持的 KernelSU 版本上，Sui 会在 shell 子进程降权到 UID 2000 之前设置 no-escape 限制，使 Rish、shell 模式 Shizuku API、UserService 以及它们的后代进程不能再通过 KernelSU 重新提权到 root。修改后需要重启。如果当前 KernelSU 不支持所需 UAPI，Sui 会自动关闭该选项，而不是让 shell 后端启动失败。
-* **ADB Root**：可以选择 **关闭**、**下次启动启用一次** 或 **始终启用**。修改后需要重启才会生效。
+* **[ADB Root](#adb-root)**：可选择 **关闭** 或 **始终启用**。
 
 这些选项都由 Sui 服务负责持久化。部分启动阶段功能内部仍会使用 `/data/adb/sui/` 下的 marker 文件，但正常使用时应当通过管理界面修改，不再需要手动创建或删除这些文件。
 
@@ -95,11 +95,10 @@ Sui 还提供可选的 `adb root` 支持。ADB Root 仅需支持 **Android 11（
 
 该功能默认关闭。打开 Sui 管理界面，点击右上角菜单，进入 **ADB Root**，然后选择：
 
-* **关闭**：保持 `adb root` 支持关闭。
-* **下次启动启用一次**：只对下一次开机启用。一次性状态会在 Supervisor 准备阶段被消费，因此本次开机完成后，管理界面中的状态会自动回落为 **关闭**。
-* **始终启用**：之后每次开机都启用，直到你重新改为 **关闭**。
+* **关闭**：Sui 停用 ZN 后端，或解除自己的 APEX Bind Mount 并恢复原版 adbd。ADB 连接可能短暂中断，受支持的 APEX 挂载无需重启设备。
+* **始终启用**：在设备运行时应用所选后端，重启后仍保持启用，直到改为 **关闭**。
 
-修改模式后请重启设备。设备以启用 ADB Root 的状态启动完成后，像平常一样使用 `adb root` 即可。
+此选项可在运行中启用。Sui 会在需要时重启 adbd，ADB 可能短暂断开。**ZN 注入**选项选择后端；启用期间切换后端会通过一次 adbd 重启生效。
 
 > 该功能依赖你的 root 实现和设备 SELinux 策略。Sui 会在启用前检查所需的 `setcurrent`、`dyntransition` 和 `setsockcreate` 权限。
 >  现有应用行为不会变化；这个功能只影响设备上的 `adbd` 链路。
@@ -244,7 +243,7 @@ adb logcat -v time | grep -i sui
 
 ### 可选功能异常
 
-- 对于 **ADB Root** 和 **禁止 Shell 提权 (KSU)**，请从 Sui 管理界面修改选项，并重启一次，让启动阶段配置真正生效。
+- 各后端的行为见 [ADB Root](#adb-root)。修改 **禁止 Shell 提权 (KSU)** 设置后需要重启设备。
 - 如有需要，优先导出 KernelSU / APatch 日志，同时[抓取 Sui 日志](#抓取-sui-日志)。
 - `/data/adb/sui/` 下的 marker 文件属于实现细节。只有排查问题时才需要检查，正常使用不需要手动修改。
 
@@ -289,7 +288,7 @@ Sui 依赖 [Zygisk](https://github.com/topjohnwu/zygisk-module-sample)，它允�
 
 * **adbd wrapper / preload（可选）**
 
-    * 启用 Bind Mount ADB Root 时，Native Supervisor 在服务启动阶段为动态链接的 `/apex/com.android.adbd/bin/adbd` 准备 wrapper 和 preload 库；保留历史非 APEX 兼容分支，但不属于支持范围
+    * 启用 Bind Mount ADB Root 时，Native Supervisor 在服务启动或运行时启用后，为动态链接的 `/apex/com.android.adbd/bin/adbd` 准备 wrapper 和 preload 库；保留历史非 APEX 兼容分支，但不属于支持范围
     * wrapper 会把 `--root_seclabel=...` 改写为当前 root 实现对应的 SELinux 域，并注入 `LD_PRELOAD`
     * preload hook 会拦截 `selinux_android_setcon()` / `setcon()`，让 `adbd` 切换到 root 域，同时把 `sockcreate` 恢复为预期的 `adbd` label
 

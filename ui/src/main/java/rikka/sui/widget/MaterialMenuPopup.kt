@@ -129,8 +129,8 @@ fun PopupMenu.showMaterialMenu(anchor: View, endInsetDp: Int = 0, onDismiss: () 
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
             minimumHeight = dp(44f)
-            isClickable = item.isEnabled
-            isFocusable = item.isEnabled
+            isEnabled = item.isEnabled
+            isFocusable = isEnabled
             background = RippleDrawable(ColorStateList.valueOf(ColorUtils.setAlphaComponent(ripple, 0x20)), rowFill, mask)
             setPadding(dp(12f), dp(2f), dp(12f), dp(2f))
         }
@@ -173,9 +173,11 @@ fun PopupMenu.showMaterialMenu(anchor: View, endInsetDp: Int = 0, onDismiss: () 
             )
         }
 
-        row.setOnClickListener {
-            popup.dismiss()
-            menu.performIdentifierAction(item.itemId, 0)
+        if (row.isEnabled) {
+            row.setOnClickListener {
+                popup.dismiss()
+                menu.performIdentifierAction(item.itemId, 0)
+            }
         }
         content.addView(
             row,

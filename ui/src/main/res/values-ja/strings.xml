@@ -46,10 +46,14 @@
     <string name="action_adb_root">ADB Root</string>
     <string name="adb_root_zn_injection">ZN インジェクション</string>
     <string name="adb_root_off">無効</string>
-    <string name="adb_root_once">次回起動時のみ有効</string>
     <string name="adb_root_always">常に有効</string>
     <string name="toast_restart_device">端末の再起動後に有効になりますにゃ</string>
-    <string name="toast_adb_root_failed">ADB Root 設定を更新できませんでした</string>
+    <string name="toast_adb_root_saved">保存しましたにゃ</string>
+    <string name="toast_adb_root_unconfirmed">保存しましたが、反映は未確認ですにゃ</string>
+    <string name="toast_adb_root_applied">適用されましたにゃ</string>
+    <string name="toast_adb_root_not_applied">有効にできませんでしたにゃ</string>
+    <string name="toast_adb_root_off_not_applied">無効にできませんでしたにゃ</string>
+    <string name="toast_adb_root_failed">設定を更新できませんでしたにゃ</string>
   <string name="about_version">v%1$s</string>
   <string name="about_license_part1">このプロジェクトは GPLv3 に基づいています</string>
   <string name="about_license_part2">GitHub</string>

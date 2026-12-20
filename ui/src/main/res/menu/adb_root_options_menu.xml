@@ -9,10 +9,6 @@
         android:title="@string/adb_root_off"
         android:checkable="true" />
     <item
-        android:id="@+id/adb_root_once"
-        android:title="@string/adb_root_once"
-        android:checkable="true" />
-    <item
         android:id="@+id/adb_root_always"
         android:title="@string/adb_root_always"
         android:checkable="true" />

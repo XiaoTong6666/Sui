@@ -60,7 +60,7 @@ Sui の動作には対応した root 環境が必要です。Magisk の場合は
 * **デフォルト値を変更** 明示的な UID 権限ルールを持たないアプリが継承する既定権限を設定します。Ask、root、shell、Deny、Hide を選択できます。
 * **旧式 Shizuku 互換** 古い Shizuku クライアントが使用する明示的な `REQUEST_BINDER` ブロードキャスト方式を必要に応じて互換対応します。Shizuku 本体がインストール済みの場合、この互換フックは要求を横取りせず、通常の Sui 権限ルーティングと Hide の動作もそのまま使用されます。
 * **Shell の昇格を禁止 (KSU)** 対応する KernelSU では、Sui の shell 子プロセスが UID 2000 に降格する前に no-escape 制限を設定し、Rish、shell モードの Shizuku API、UserService、およびその子孫プロセスが KernelSU 経由で再び root へ昇格するのを防ぎます。変更後は再起動が必要です。必要な UAPI を KernelSU がサポートしていない場合、shell バックエンドの起動を失敗させるのではなく、この設定を自動的に無効化します。
-* **ADB Root** **無効**、**次回起動時のみ有効**、**常に有効** の 3 モードを選択できます。変更後は再起動が必要です。
+* **[ADB Root](#adb-root)** **無効** または **常に有効** を選択できます。
 
 これらの設定は Sui サービスが永続化します。一部のブート時機能は内部的には `/data/adb/sui/` 配下のマーカーファイルを使用しますが、通常はファイルを手動で作成・削除せず、管理 UI から変更してください。
 
@@ -92,11 +92,10 @@ Sui はオプションで `adb root` をサポートしています。ADB Root �
 
 この機能はデフォルトで無効です。Sui 管理 UI を開き、右上メニューから **ADB Root** を選び、次のいずれかを設定します。
 
-* **無効** `adb root` サポートを無効のままにします。
-* **次回起動時のみ有効** 次の 1 回の起動だけ有効化します。この一時設定は Supervisor の準備処理で消費されるため、その起動後は管理 UI の表示が自動的に **無効** に戻ります。
-* **常に有効** **無効** に戻すまで、毎回の起動で有効化します。
+* **無効** Sui は ZN バックエンドを無効化するか、自身の APEX Bind Mount を解除して元の adbd に戻します。ADB 接続は一時的に切れることがありますが、対応する APEX マウントでは端末の再起動は不要です。
+* **常に有効** 端末の動作中に選択した方式を適用し、**無効** に戻すまで再起動後も有効にします。
 
-モード変更後は端末を再起動してください。ADB Root が有効な状態で起動した後は、通常通り `adb root` を使用できます。
+端末を再起動せずに有効化できます。Sui が adbd を再起動すると、ADB 接続が一時的に切れることがあります。**ZN インジェクション**はバックエンドを選択します。有効中に切り替えると、adbd の 1 回の再起動で新しいバックエンドに切り替わります。
 
 > この機能は使用している root 実装や SELinux ポリシーに依存します。Sui は必要な `setcurrent`、`dyntransition`、`setsockcreate` 権限があるかを確認した上で有効化します。  
 > 既存アプリの動作は変更されません。影響するのはデバイス上の `adbd` パスだけです。  
@@ -216,7 +215,7 @@ debug ビルドでは再現せず、release ビルドでのみ発生する場合
 
 ### オプション機能が期待通り動かない
 
-- **ADB Root** と **Shell の昇格を禁止 (KSU)** は Sui 管理 UI から設定し、ブート時設定を反映するために端末を一度再起動してください。
+- 方式ごとの動作は [ADB Root](#adb-root) を参照してください。**Shell の昇格を禁止 (KSU)** の変更には端末の再起動が必要です。
 - 必要に応じて KernelSU / APatch のログを書き出し、併せて [Sui のログ取得](#sui-のログ取得) を参照してください。
 - `/data/adb/sui/` 配下の marker ファイルは実装詳細です。問題の切り分け時に確認することはありますが、通常は手動で編集する必要はありません。
 
@@ -254,7 +253,7 @@ Sui は [Zygisk](https://github.com/topjohnwu/zygisk-module-sample) に依存し
   * 対象 `Activity` の `Intent` に Sui の extra と token が含まれている場合、`SuiActivity` をインスタンス化して表示。
 
 * **adbd wrapper / preload（オプション）**  
-  * `adb root` の Bind Mount 方式が有効な場合、Native Supervisor がサービス起動時に動的リンクされた `/apex/com.android.adbd/bin/adbd` 用のラッパーと preload ライブラリを準備します。従来の非 APEX 用互換コードは維持しますが、サポート対象外です。
+  * `adb root` の Bind Mount 方式が有効な場合、Native Supervisor がサービス起動時、または実行中に設定を有効にしたときに、動的リンクされた `/apex/com.android.adbd/bin/adbd` 用のラッパーと preload ライブラリを準備します。従来の非 APEX 用互換コードは維持しますが、サポート対象外です。
   * ラッパーは `--root_seclabel=…` を現在の root 実装に対応した SELinux ドメインに書き換え、`LD_PRELOAD` を注入。  
   * preload フックは `selinux_android_setcon()`／`setcon()` を捕捉し、`adbd` が root ドメインに切り替わりつつ `sockcreate` ラベルは期待通りの `adbd` ラベルに復元されます。
 

@@ -47,10 +47,14 @@
     <string name="action_adb_root">ADB Root</string>
     <string name="adb_root_zn_injection">ZN 注入</string>
     <string name="adb_root_off">关闭</string>
-    <string name="adb_root_once">下次启动启用一次</string>
     <string name="adb_root_always">始终启用</string>
     <string name="toast_restart_device">重启设备后生效喵</string>
-    <string name="toast_adb_root_failed">更新 ADB Root 设置失败</string>
+    <string name="toast_adb_root_saved">已保存喵</string>
+    <string name="toast_adb_root_unconfirmed">已保存，暂未确认生效喵</string>
+    <string name="toast_adb_root_applied">已生效喵</string>
+    <string name="toast_adb_root_not_applied">启用失败喵</string>
+    <string name="toast_adb_root_off_not_applied">关闭失败喵</string>
+    <string name="toast_adb_root_failed">更新配置失败喵</string>
     <string name="about_version">v%1$s</string>
     <string name="about_license_part1">本项目遵循 GPLv3 在 </string>
     <string name="about_license_part2">GitHub</string>

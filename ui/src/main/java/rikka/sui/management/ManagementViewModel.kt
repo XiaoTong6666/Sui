@@ -52,8 +52,13 @@ class ManagementViewModel : ViewModel() {
     var isMonetEnabled = false
     var isLegacyShizukuBinderCompatEnabled = false
     var isKsuNoEscapeEnabled = false
-    var adbRootMode = ADB_ROOT_OFF
-    var isAdbRootZnInjectionEnabled = false
+    val adbRootState get() = AdbRootController.state
+    val isAdbRootEnabled: Boolean?
+        get() = adbRootState.value?.confirmedEnabled
+    val isAdbRootZnInjectionEnabled: Boolean
+        get() = adbRootState.value?.znInjectionEnabled ?: false
+    val isAdbRootBusy: Boolean
+        get() = adbRootState.value?.busy == true
     private var hasLoadedGlobalSettings = false
     val appList = MutableLiveData<Resource<List<AppInfo>?>?>(null)
     private var currentQuery: String? = null
@@ -61,11 +66,12 @@ class ManagementViewModel : ViewModel() {
 
     private fun buildDisplayList(): List<AppInfo> {
         var tempSequence = fullList.asSequence()
-        if (!currentQuery.isNullOrBlank()) {
+        val query = currentQuery
+        if (!query.isNullOrBlank()) {
             tempSequence = tempSequence.filter { appInfo ->
                 val appName = appInfo.label ?: ""
                 val packageName = appInfo.packageInfo.packageName
-                appName.contains(currentQuery!!, ignoreCase = true) || packageName.contains(currentQuery!!, ignoreCase = true)
+                appName.contains(query, ignoreCase = true) || packageName.contains(query, ignoreCase = true)
             }
         }
         return tempSequence.sortedWith(AppInfoComparator()).toList()
@@ -192,48 +198,29 @@ class ManagementViewModel : ViewModel() {
         }
     }
 
-    fun setAdbRootMode(mode: Int, onResult: (Boolean) -> Unit) {
+    fun setAdbRootEnabled(enabled: Boolean) {
         if (uiDebugMode) {
-            adbRootMode = mode
-            previewSettings?.edit { putInt("adb_root_mode", mode) }
-            onResult(true)
+            previewSettings?.edit {
+                putInt("adb_root_mode", if (enabled) PREVIEW_ADB_ROOT_ALWAYS else 0)
+            }
+            AdbRootController.setPreviewState(enabled, isAdbRootZnInjectionEnabled)
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            val mask = BridgeServiceClient.FLAG_ADB_ROOT_ONCE or BridgeServiceClient.FLAG_ADB_ROOT_ALWAYS
-            val value = when (mode) {
-                ADB_ROOT_ONCE -> BridgeServiceClient.FLAG_ADB_ROOT_ONCE
-                ADB_ROOT_ALWAYS -> BridgeServiceClient.FLAG_ADB_ROOT_ALWAYS
-                else -> 0
-            }
-            val success = BridgeServiceClient.updateGlobalSettings(mask, value)
-
-            withContext(Dispatchers.Main) {
-                if (success) {
-                    adbRootMode = mode
-                }
-                onResult(success)
-            }
-        }
+        AdbRootController.setEnabled(enabled)
     }
 
-    fun toggleAdbRootZnInjection(onResult: (Boolean) -> Unit) {
+    fun toggleAdbRootZnInjection() {
         val newState = !isAdbRootZnInjectionEnabled
         if (uiDebugMode) {
-            isAdbRootZnInjectionEnabled = newState
             previewSettings?.edit { putBoolean("adb_root_zn_injection", newState) }
-            onResult(true)
+            AdbRootController.setPreviewState(isAdbRootEnabled == true, newState)
             return
         }
+        AdbRootController.setZnInjection(newState)
+    }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val mask = BridgeServiceClient.FLAG_ADB_ROOT_ZN_INJECTION
-            val success = BridgeServiceClient.updateGlobalSettings(mask, if (newState) mask else 0)
-            withContext(Dispatchers.Main) {
-                if (success) isAdbRootZnInjectionEnabled = newState
-                onResult(success)
-            }
-        }
+    fun consumeAdbRootFeedback(seq: Long) {
+        AdbRootController.consumeFeedback(seq)
     }
 
     fun batchUpdate(targetMode: Int, context: Context) {
@@ -272,8 +259,10 @@ class ManagementViewModel : ViewModel() {
             isMonetEnabled = UiStyleSettings.isMonetEnabled(context)
             isLegacyShizukuBinderCompatEnabled = prefs.getBoolean("legacy_compat", false)
             isKsuNoEscapeEnabled = prefs.getBoolean("ksu_no_escape", false)
-            adbRootMode = prefs.getInt("adb_root_mode", ADB_ROOT_OFF)
-            isAdbRootZnInjectionEnabled = prefs.getBoolean("adb_root_zn_injection", false)
+            AdbRootController.setPreviewState(
+                prefs.getInt("adb_root_mode", 0) == PREVIEW_ADB_ROOT_ALWAYS,
+                prefs.getBoolean("adb_root_zn_injection", false),
+            )
             reloadJob = viewModelScope.launch(Dispatchers.IO) {
                 val fakeData = createFakeAppList()
                 fullList.clear()
@@ -286,21 +275,29 @@ class ManagementViewModel : ViewModel() {
         reloadJob = viewModelScope.launch(Dispatchers.IO) {
             val pm = context.packageManager
             try {
-                if (!hasLoadedGlobalSettings) {
-                    val flags = BridgeServiceClient.getGlobalSettings()
-                    showOnlyShizukuApps = (flags and BridgeServiceClient.FLAG_SHOW_ONLY_SHIZUKU_APPS) != 0
-                    isMonetEnabled = (flags and BridgeServiceClient.FLAG_MONET_DISABLED) == 0
-                    isLegacyShizukuBinderCompatEnabled =
-                        (flags and BridgeServiceClient.FLAG_LEGACY_SHIZUKU_BINDER_COMPAT) != 0
-                    isKsuNoEscapeEnabled = (flags and BridgeServiceClient.FLAG_KSU_NO_ESCAPE) != 0
-                    isAdbRootZnInjectionEnabled =
-                        (flags and BridgeServiceClient.FLAG_ADB_ROOT_ZN_INJECTION) != 0
-                    adbRootMode = when {
-                        (flags and BridgeServiceClient.FLAG_ADB_ROOT_ALWAYS) != 0 -> ADB_ROOT_ALWAYS
-                        (flags and BridgeServiceClient.FLAG_ADB_ROOT_ONCE) != 0 -> ADB_ROOT_ONCE
-                        else -> ADB_ROOT_OFF
+                val settingsGeneration = withContext(Dispatchers.Main.immediate) {
+                    AdbRootController.beginSettingsRefresh()
+                }
+                if (!hasLoadedGlobalSettings || settingsGeneration != null) {
+                    val flags = BridgeServiceClient.getGlobalSettingsOrNull()
+                    if (flags != null && !hasLoadedGlobalSettings) {
+                        showOnlyShizukuApps = (flags and BridgeServiceClient.FLAG_SHOW_ONLY_SHIZUKU_APPS) != 0
+                        isMonetEnabled = (flags and BridgeServiceClient.FLAG_MONET_DISABLED) == 0
+                        isLegacyShizukuBinderCompatEnabled =
+                            (flags and BridgeServiceClient.FLAG_LEGACY_SHIZUKU_BINDER_COMPAT) != 0
+                        isKsuNoEscapeEnabled = (flags and BridgeServiceClient.FLAG_KSU_NO_ESCAPE) != 0
+                        hasLoadedGlobalSettings = true
                     }
-                    hasLoadedGlobalSettings = true
+                    if (settingsGeneration != null) {
+                        val confirmed = if (flags == null) {
+                            BridgeServiceClient.ADB_ROOT_CONFIRMED_UNKNOWN
+                        } else {
+                            BridgeServiceClient.getAdbRootConfirmedEnabled()
+                        }
+                        withContext(Dispatchers.Main.immediate) {
+                            AdbRootController.onSettingsLoaded(settingsGeneration, flags, confirmed)
+                        }
+                    }
                 }
 
                 val result = BridgeServiceClient.getApplications(-1, showOnlyShizukuApps)
@@ -375,8 +372,7 @@ class ManagementViewModel : ViewModel() {
     }
 
     companion object {
-        const val ADB_ROOT_OFF = 0
-        const val ADB_ROOT_ONCE = 1
-        const val ADB_ROOT_ALWAYS = 2
+        // Preserve the preview preference value; the removed next-boot mode was 1.
+        private const val PREVIEW_ADB_ROOT_ALWAYS = 2
     }
 }
