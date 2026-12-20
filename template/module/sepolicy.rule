@@ -1,6 +1,8 @@
 # Allow adbd to transition to %su_secon%:s0 context
 allow adbd adbd process setcurrent
 allow adbd %su_secon% process dyntransition
+allow adbd %su_secon% unix_stream_socket { connectto getattr getopt read write }
+allow %su_secon% adbd unix_stream_socket { getattr getopt read write }
 
 # Allow the Sui shell child to transition from the root implementation domain to shell.
 allow %su_secon% %su_secon% process setcurrent

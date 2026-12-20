@@ -19,25 +19,26 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <link.h>
 #include <sys/auxv.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #define SUI_LOG_COMPONENT "Adbd"
 #include <logging.h>
 #include <time.h>
 #include <initializer_list>
+#include <adbd_control_protocol.h>
 #include <adbd_inject_protocol.hpp>
-#include <adbd_boot_marker.h>
 
 #include <zygisk_next_api.h>
 
 namespace {
 
-constexpr char kReadyMarker[] = "/data/adb/sui/adbd_inject_prepared";
-constexpr char kRootLabelFile[] = "/data/adb/sui/seclabel";
 constexpr char kDefaultRootLabel[] = "u:r:su:s0";
 constexpr char kAdbdLabel[] = "u:r:adbd:s0";
 
@@ -49,7 +50,7 @@ Setcon original_selinux_android_setcon = nullptr;
 Setcon original_setcon = nullptr;
 Debuggable original_debuggable = nullptr;
 PropertyGet original_property_get = nullptr;
-char root_label[128]{};
+char root_label[sui::adbd::control::kRootLabelSize]{};
 sui::adbd::Protocol protocol;
 
 uint64_t StartToken() {
@@ -137,32 +138,107 @@ int LocateMainExecutable(dl_phdr_info* info, size_t, void* opaque) {
     return 0;
 }
 
-bool ReadRootLabel() {
-    char expected[64]{};
-    if (!sui::adbd::CurrentBootMarker(expected, sizeof(expected)))
+bool ReadSelfStartTime(uint64_t& result) {
+    char stat[4096];
+    const int fd = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
         return false;
-    int marker = open(kReadyMarker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (marker < 0)
+    ssize_t bytes;
+    do {
+        bytes = read(fd, stat, sizeof(stat) - 1);
+    } while (bytes < 0 && errno == EINTR);
+    close(fd);
+    if (bytes <= 0 || static_cast<size_t>(bytes) == sizeof(stat) - 1)
         return false;
-    char actual[64]{};
-    ssize_t marker_bytes = read(marker, actual, sizeof(actual));
-    close(marker);
-    if (marker_bytes != static_cast<ssize_t>(strlen(expected)) ||
-        memcmp(actual, expected, static_cast<size_t>(marker_bytes)) != 0)
+    stat[bytes] = '\0';
+    const char* next = strrchr(stat, ')');
+    if (!next)
         return false;
+    ++next;
+    for (int field = 3; field < 22; ++field) {
+        next += strspn(next, " ");
+        next = strchr(next, ' ');
+        if (!next)
+            return false;
+    }
+    next += strspn(next, " ");
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long value = strtoull(next, &end, 10);
+    if (errno || end == next || (*end != ' ' && *end != '\0'))
+        return false;
+    result = value;
+    return true;
+}
 
-    FILE* file = fopen(kRootLabelFile, "re");
-    if (!file)
-        return false;
-    const bool read_ok = fgets(root_label, sizeof(root_label), file) != nullptr;
-    fclose(file);
-    if (!read_ok)
-        return false;
+bool ValidRootLabel(const char* label, size_t size) {
+    const size_t length = strnlen(label, size);
+    return length > 7 && strncmp(label, "u:r:", 4) == 0 && length < size &&
+           strcmp(label + length - 3, ":s0") == 0;
+}
 
-    root_label[strcspn(root_label, "\r\n")] = '\0';
-    const size_t length = strlen(root_label);
-    return length > 7 && strncmp(root_label, "u:r:", 4) == 0 &&
-           strcmp(root_label + length - 3, ":s0") == 0;
+int ConnectSupervisor(sui::adbd::control::Policy& policy) {
+    const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    const auto fail = [fd](const char* stage, int error = 0) {
+        LOGW("ZN control: %s failed (errno=%d)", stage, error);
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    };
+    if (fd < 0)
+        return fail("socket", errno);
+    timeval timeout{3, 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+        return fail("socket timeouts", errno);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    constexpr size_t name_length = sizeof(sui::adbd::control::kSocketName) - 1;
+    static_assert(name_length + 1 <= sizeof(address.sun_path));
+    memcpy(address.sun_path + 1, sui::adbd::control::kSocketName, name_length);
+    const auto address_length =
+        static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name_length);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&address), address_length) != 0)
+        return fail("connect", errno);
+
+    ucred credentials{};
+    socklen_t credentials_length = sizeof(credentials);
+    char peer_context[sui::adbd::control::kRootLabelSize]{};
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &credentials_length) != 0)
+        return fail("SO_PEERCRED", errno);
+    if (credentials_length != sizeof(credentials) || credentials.uid != 0)
+        return fail("peer credentials");
+    errno = 0;
+    if (!sui::adbd::control::ReadPeerContext(fd, peer_context, sizeof(peer_context)))
+        return fail("SO_PEERSEC", errno);
+
+    sui::adbd::control::Hello hello;
+    hello.nonce = attempt_token;
+    if (!ReadSelfStartTime(hello.start_time))
+        return fail("read process start time");
+    errno = 0;
+    if (!sui::adbd::control::SendPacket(fd, hello))
+        return fail("send HELLO", errno);
+    errno = 0;
+    if (!sui::adbd::control::ReceivePacket(fd, policy))
+        return fail("receive POLICY", errno);
+    if (!sui::adbd::control::ValidHeader(policy.header, sui::adbd::control::MessageType::Policy) ||
+        policy.nonce != hello.nonce)
+        return fail("validate POLICY header");
+    if (!ValidRootLabel(policy.root_label, sizeof(policy.root_label)) ||
+        strcmp(peer_context, policy.root_label) != 0)
+        return fail("validate POLICY label");
+    return fd;
+}
+
+void SendReady(int fd, const sui::adbd::control::Policy& policy,
+               sui::adbd::control::ReadyResult result) {
+    sui::adbd::control::Ready ready;
+    ready.nonce = policy.nonce;
+    ready.generation = policy.generation;
+    ready.result = result;
+    ready.failure = static_cast<uint32_t>(protocol.GetFailure());
+    sui::adbd::control::SendPacket(fd, ready);
 }
 
 struct HookRegistration {
@@ -185,16 +261,28 @@ void OnModuleLoaded(void*, const ZygiskNextAPI* api) {
         return;
     }
     Report("initializing");
-    if (!ReadRootLabel()) {
-        protocol.Fail(sui::adbd::Failure::MissingConfiguration);
-        Report("missing-prepared-configuration");
+    sui::adbd::control::Policy policy;
+    const int control = ConnectSupervisor(policy);
+    if (control < 0) {
+        protocol.Deny();
+        Report("supervisor-unavailable");
         return;
     }
+    if (policy.decision != sui::adbd::control::Decision::Allow) {
+        protocol.Deny();
+        SendReady(control, policy, sui::adbd::control::ReadyResult::NoHooks);
+        close(control);
+        Report("policy-denied");
+        return;
+    }
+    memcpy(root_label, policy.root_label, sizeof(root_label));
 
     MainImage main{reinterpret_cast<void*>(getauxval(AT_PHDR))};
     dl_iterate_phdr(LocateMainExecutable, &main);
     if (!main.base) {
         protocol.Fail(sui::adbd::Failure::MissingExecutable);
+        SendReady(control, policy, sui::adbd::control::ReadyResult::HookFailed);
+        close(control);
         Report("missing-executable");
         return;
     }
@@ -230,15 +318,21 @@ void OnModuleLoaded(void*, const ZygiskNextAPI* api) {
         }
         protocol.Fail(rollback_ok ? sui::adbd::Failure::HookFailure
                                   : sui::adbd::Failure::RollbackFailure);
+        SendReady(control, policy, sui::adbd::control::ReadyResult::HookFailed);
+        close(control);
         Report(rollback_ok ? "hook-install-failed" : "hook-rollback-failed");
         return;
     }
 
     // Only fully initialized hooks become active.
     if (!protocol.Complete()) {
+        SendReady(control, policy, sui::adbd::control::ReadyResult::HookFailed);
+        close(control);
         Report("initialization-cancelled");
         return;
     }
+    SendReady(control, policy, sui::adbd::control::ReadyResult::HooksInstalled);
+    close(control);
     Report("initialized");
 }
 

@@ -16,12 +16,14 @@
 
 #define SUI_LOG_COMPONENT "Supervisor"
 #include <logging.h>
-#include <android/api-level.h>
 #include <config.h>
 #include <misc.h>
 #include <private/ScopedFd.h>
 #include <selinux.h>
 #include <legacy_dex_runtime.h>
+#include <adbd_boot_marker.h>
+#include <adbd_control_protocol.h>
+#include "adb_root_apex.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -36,19 +38,24 @@
 #include <functional>
 #include <initializer_list>
 #include <iterator>
+#include <optional>
+#include <poll.h>
 #include <string>
 #include <string_view>
 #include <sys/file.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/system_properties.h>
+#include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 int prepare_adb_root_main(int argc, char** argv, bool* already_prepared);
-bool adbd_apex_running_from_backup();
+bool adbd_running_from_backup(pid_t pid, bool apex_only, bool require_preload);
 int sui_logcat_main(int argc, char** argv);
 
 namespace {
@@ -700,39 +707,672 @@ bool CheckAdbPolicy(const std::string& module) {
     return false;
 }
 
+constexpr char kAdbRootEnabled[] = "/data/adb/sui/enable_adb_root";
+constexpr char kAdbRootOffRequest[] = "/data/adb/sui/adb_root_off_request";
+constexpr char kAdbRootApplyStatus[] = "/data/adb/sui/adb_root_apply_status";
+constexpr char kApexAdbRevokePending[] = "/data/adb/sui/adbd_apex_revoke_pending";
+constexpr char kAdbRootInjection[] = "/data/adb/sui/enable_adb_root_injection";
+constexpr char kAdbdLabel[] = "u:r:adbd:s0";
+
+enum class BootMarkerState { Inactive, Current, Error };
+enum class AdbRootResult { Done, Applied, Failed, Deferred, Retry, Pending };
+
+bool ModulePaused(const std::string& module);
+
+std::optional<bool> ReadAdbRootEnabled() {
+    if (access(kAdbRootEnabled, F_OK) == 0)
+        return true;
+    if (errno == ENOENT)
+        return false;
+    return std::nullopt;
+}
+
+std::string ReadAdbRootRequest(bool enabled) {
+    char value[40];
+    const char* marker = enabled ? kAdbRootEnabled : kAdbRootOffRequest;
+    ScopedFd fd(open(marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (fd.get() < 0)
+        return {};
+    const ssize_t count = read_eintr(fd.get(), value, sizeof(value));
+    if (count != 37 || value[36] != '\n')
+        return {};
+    for (size_t i = 0; i < 36; ++i) {
+        const char c = value[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-')
+                return {};
+        } else if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) {
+            return {};
+        }
+    }
+    return std::string(value, 36);
+}
+
+bool MatchesAdbRootRequest(const std::string& request, bool enabled) {
+    return ReadAdbRootEnabled() == enabled && ReadAdbRootRequest(enabled) == request;
+}
+
+void PublishAdbRootApplyStatus(const std::string& request, bool enabled, bool applied) {
+    if (request.empty() || !MatchesAdbRootRequest(request, enabled))
+        return;
+    char boot[40];
+    if (!sui::adbd::ReadBootUuid(boot, sizeof(boot)))
+        return;
+    // The management IPC record stores the raw kernel boot UUID.
+    const auto status = "v1\n" + request + "\n" + boot + "\n" + (applied ? "active\n" : "failed\n");
+    char tmp[] = "/data/adb/sui/adb_root_apply_status.XXXXXX";
+    ScopedFd fd(mkstemp(tmp));
+    if (fd.get() < 0) {
+        PLOGE("create ADB root apply status");
+        return;
+    }
+    if (write_full(fd.get(), status.data(), status.size()) != 0) {
+        PLOGE("write ADB root apply status");
+    } else if (MatchesAdbRootRequest(request, enabled)) {
+        // The consumer also verifies the current request, covering a change
+        // between this check and the rename.
+        if (rename(tmp, kAdbRootApplyStatus) == 0)
+            return;
+        PLOGE("publish ADB root apply status");
+    }
+    unlink(tmp);
+}
+
+bool AdbRootOff() {
+    return !ReadAdbRootEnabled().value_or(true);
+}
+
+BootMarkerState ReadAdbBootMarker(const char* path, const char* expected) {
+    ScopedFd fd(open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (fd.get() < 0)
+        return errno == ENOENT ? BootMarkerState::Inactive : BootMarkerState::Error;
+    char found[64];
+    const ssize_t count = read_eintr(fd.get(), found, sizeof(found));
+    if (count < 0)
+        return BootMarkerState::Error;
+    const size_t size = strlen(expected);
+    return static_cast<size_t>(count) == size && memcmp(found, expected, size) == 0
+               ? BootMarkerState::Current
+               : BootMarkerState::Inactive;
+}
+
+int RequestAdbdProperty(const char* name, const char* value) {
+    const pid_t pid = Spawn({"/system/bin/setprop", name, value});
+    return pid > 0 ? WaitChild(pid, 5) : -1;
+}
+
+pid_t AdbdServicePid() {
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("init.svc_debug_pid.adbd", value) <= 0)
+        return -1;
+    char* end = nullptr;
+    errno = 0;
+    const long pid = strtol(value, &end, 10);
+    return !errno && end != value && !*end && pid > 0 && pid <= INT_MAX ? static_cast<pid_t>(pid)
+                                                                        : -1;
+}
+
+uint64_t AdbdControlGeneration() {
+    timespec now{};
+    if (clock_gettime(CLOCK_BOOTTIME, &now) != 0)
+        return 0;
+    return static_cast<uint64_t>(now.tv_sec) * 1000000000ULL + now.tv_nsec;
+}
+
+bool ParseStartTime(const std::string& value, uint64_t& result) {
+    if (value.empty())
+        return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = strtoull(value.c_str(), &end, 10);
+    if (errno || !end || *end)
+        return false;
+    result = parsed;
+    return true;
+}
+
+bool ReadOwnSecurityContext(char* context, size_t size) {
+    ScopedFd fd(open("/proc/self/attr/current", O_RDONLY | O_CLOEXEC));
+    if (fd.get() < 0)
+        return false;
+    const ssize_t count = read_eintr(fd.get(), context, size);
+    if (count < 0)
+        return false;
+    auto length = static_cast<size_t>(count);
+    if (length == 0 || length >= size) {
+        errno = length == 0 ? EINVAL : ERANGE;
+        return false;
+    }
+    if (context[length - 1] == '\0')
+        --length;
+    if (length > 0 && context[length - 1] == '\n')
+        --length;
+    if (length == 0 || memchr(context, '\0', length) != nullptr ||
+        memchr(context, '\n', length) != nullptr) {
+        errno = EINVAL;
+        return false;
+    }
+    context[length] = '\0';
+    return true;
+}
+
+int CreateAdbdControlSocket() {
+    const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return -1;
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    constexpr size_t name_length = sizeof(sui::adbd::control::kSocketName) - 1;
+    static_assert(name_length + 1 <= sizeof(address.sun_path));
+    memcpy(address.sun_path + 1, sui::adbd::control::kSocketName, name_length);
+    const auto address_length =
+        static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name_length);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&address), address_length) != 0 ||
+        listen(fd, 4) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+struct AdbdControlResult {
+    bool complete = false;
+    pid_t pid = -1;
+    std::string start_time;
+    std::string request;
+    sui::adbd::control::Decision decision = sui::adbd::control::Decision::Deny;
+    sui::adbd::control::ReadyResult ready = sui::adbd::control::ReadyResult::HookFailed;
+};
+
+struct AdbdControlSession {
+    explicit AdbdControlSession(int fd) : connection(fd) {
+    }
+
+    ScopedFd connection;
+    Clock::time_point deadline = Clock::now() + std::chrono::seconds(2);
+    AdbdControlResult result;
+    std::optional<sui::adbd::control::Policy> policy;
+};
+
+AdbdControlResult ServeAdbdControl(int listener, const std::string& module, int timeout_ms,
+                                   std::optional<AdbdControlSession>& session) {
+    const auto fail = [&session](const char* stage, int error = 0) {
+        LOGW("adbd ZN control: %s failed (errno=%d)", stage, error);
+        session.reset();
+        return AdbdControlResult{};
+    };
+    if (listener < 0)
+        return {};
+    if (session && Clock::now() >= session->deadline)
+        return fail(session->policy ? "receive READY timeout" : "receive HELLO timeout");
+    pollfd event{session ? session->connection.get() : listener, POLLIN, 0};
+    int poll_result;
+    do {
+        poll_result = poll(&event, 1, timeout_ms);
+    } while (poll_result < 0 && errno == EINTR);
+    if (poll_result <= 0)
+        return {};
+    if (!(event.revents & POLLIN))
+        return session ? fail("peer disconnected") : AdbdControlResult{};
+
+    if (!session) {
+        const int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (fd < 0)
+            return fail("accept", errno);
+        session.emplace(fd);
+        ucred credentials{};
+        socklen_t length = sizeof(credentials);
+        char peer_context[128]{};
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) != 0)
+            return fail("SO_PEERCRED", errno);
+        if (length != sizeof(credentials) || credentials.uid != 0 || credentials.pid <= 0)
+            return fail("peer credentials");
+        errno = 0;
+        if (!sui::adbd::control::ReadPeerContext(fd, peer_context, sizeof(peer_context)))
+            return fail("SO_PEERSEC", errno);
+        if (strcmp(peer_context, kAdbdLabel) != 0)
+            return fail("validate peer label");
+        session->result.pid = credentials.pid;
+        session->result.start_time = read_proc_start_time(credentials.pid);
+    }
+
+    const int fd = session->connection.get();
+    auto& result = session->result;
+    if (!session->policy) {
+        sui::adbd::control::Hello hello;
+        errno = 0;
+        if (!sui::adbd::control::ReceivePacket(fd, hello))
+            return errno == EAGAIN || errno == EWOULDBLOCK ? AdbdControlResult{}
+                                                           : fail("receive HELLO", errno);
+        if (!sui::adbd::control::ValidHeader(hello.header,
+                                             sui::adbd::control::MessageType::Hello) ||
+            !hello.nonce)
+            return fail("validate HELLO header");
+        uint64_t actual_start = 0;
+        if (!ParseStartTime(result.start_time, actual_start) || hello.start_time != actual_start)
+            return fail("validate peer start time");
+
+        sui::adbd::control::Policy policy;
+        policy.nonce = hello.nonce;
+        policy.generation = AdbdControlGeneration();
+        const auto enabled = ReadAdbRootEnabled();
+        const bool allow =
+            enabled == true && !ModulePaused(module) && access(kAdbRootInjection, F_OK) == 0;
+        result.request = ReadAdbRootRequest(enabled.value_or(false));
+        policy.decision =
+            allow ? sui::adbd::control::Decision::Allow : sui::adbd::control::Decision::Deny;
+        snprintf(policy.request, sizeof(policy.request), "%s", result.request.c_str());
+        // The effective policy label is the supervisor's own security context: the process
+        // never changes it after binding the control socket, so /proc/self/attr/current matches
+        // the label adbd reads back with SO_PEERSEC. Reading procfs directly also works before
+        // (or without) libselinux being initialized in this process, which a pure ZN toggle
+        // never does; Sui's getcon() wrapper returns ENOSYS in that state.
+        if (!ReadOwnSecurityContext(policy.root_label, sizeof(policy.root_label)))
+            return fail("read supervisor label", errno);
+        if (!policy.generation)
+            return fail("read boot generation");
+        errno = 0;
+        if (!sui::adbd::control::SendPacket(fd, policy))
+            return fail("send POLICY", errno);
+        session->policy = policy;
+        session->deadline = Clock::now() + std::chrono::seconds(2);
+    }
+
+    const auto& policy = *session->policy;
+    sui::adbd::control::Ready ready;
+    errno = 0;
+    if (!sui::adbd::control::ReceivePacket(fd, ready))
+        return errno == EAGAIN || errno == EWOULDBLOCK ? AdbdControlResult{}
+                                                       : fail("receive READY", errno);
+    if (!sui::adbd::control::ValidHeader(ready.header, sui::adbd::control::MessageType::Ready) ||
+        ready.nonce != policy.nonce || ready.generation != policy.generation)
+        return fail("validate READY");
+
+    result.complete = true;
+    result.decision = policy.decision;
+    result.ready = ready.result;
+    if (ready.result == sui::adbd::control::ReadyResult::HookFailed)
+        LOGW("adbd ZN hook setup failed: reason=%u", ready.failure);
+    auto complete = std::move(result);
+    session.reset();
+    return complete;
+}
+
+bool RecordApexRevocation(const char* boot) {
+    char tmp[] = "/data/adb/sui/adbd_apex_revoke_pending.XXXXXX";
+    ScopedFd fd(mkstemp(tmp));
+    if (fd.get() < 0)
+        return false;
+    if (write_full(fd.get(), boot, strlen(boot)) == 0 && rename(tmp, kApexAdbRevokePending) == 0)
+        return true;
+    unlink(tmp);
+    return false;
+}
+
+AdbRootResult CompleteApexRevocation(const char* state) {
+    if (unlink(kApexAdbRevokePending) != 0 && errno != ENOENT)
+        return AdbRootResult::Retry;
+    LOGI("ADB root bind mount revoked; %s", state);
+    return AdbRootResult::Applied;
+}
+
+AdbRootResult RevokePreparedApexAdbRoot(int listener, const std::string& module,
+                                        std::optional<AdbdControlSession>& session) {
+    if (stopping || !AdbRootOff())
+        return AdbRootResult::Deferred;
+    ScopedFd lock(
+        open("/data/adb/sui/adbd_setup.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (lock.get() < 0 || flock(lock.get(), LOCK_EX | LOCK_NB) != 0)
+        return AdbRootResult::Retry;
+    const auto mounts = inspect_adbd_apex_mounts();
+    if (mounts == AdbdApexMounts::Unknown) {
+        LOGW("ADB root: refusing to detach unrecognized adbd APEX mounts");
+        return AdbRootResult::Retry;
+    }
+
+    char boot[64]{};
+    if (!sui::adbd::CurrentBootMarker(boot, sizeof(boot)))
+        return AdbRootResult::Retry;
+    const auto pending = ReadAdbBootMarker(kApexAdbRevokePending, boot);
+    if (pending == BootMarkerState::Error)
+        return AdbRootResult::Retry;
+    if (mounts == AdbdApexMounts::Absent && pending == BootMarkerState::Inactive)
+        return AdbRootResult::Done;
+    if (stopping || !AdbRootOff())
+        return AdbRootResult::Deferred;
+
+    // Keep the obligation to restart across an interrupted or partial detach.
+    if (pending != BootMarkerState::Current && !RecordApexRevocation(boot)) {
+        PLOGE("record adbd APEX revocation");
+        return AdbRootResult::Retry;
+    }
+    if (RequestAdbdProperty("service.adb.root", "0") != 0) {
+        LOGW("ADB root: could not reset the root request");
+        return AdbRootResult::Retry;
+    }
+    if (!detach_adbd_apex_mounts()) {
+        LOGW("ADB root: could not restore the stock adbd APEX");
+        return AdbRootResult::Retry;
+    }
+    const pid_t pid = AdbdServicePid();
+    if (adbd_apex_running_stock(pid))
+        return CompleteApexRevocation("stock adbd is running");
+    char service_state[PROP_VALUE_MAX]{};
+    // ctl.restart would start a disabled service. If adbd is already stopped,
+    // the stock mounts are enough for its next start.
+    if (__system_property_get("init.svc.adbd", service_state) > 0 &&
+        strcmp(service_state, "stopped") == 0 && AdbdServicePid() <= 0 && pid <= 0)
+        return CompleteApexRevocation("adbd is stopped");
+    if (RequestAdbdProperty("ctl.restart", "adbd") != 0) {
+        LOGW("ADB root: could not request adbd restart after APEX detach");
+        return AdbRootResult::Retry;
+    }
+
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    while (!stopping && Clock::now() < deadline) {
+        if (adbd_apex_running_stock(AdbdServicePid()))
+            return CompleteApexRevocation("stock adbd is running");
+        ServeAdbdControl(listener, module, 100, session);
+    }
+    if (stopping)
+        return AdbRootResult::Deferred;
+    LOGW("ADB root: stock adbd not confirmed after APEX detach");
+    return AdbRootResult::Retry;
+}
+
+bool MayPrepareAdbRoot(const std::string& module, const std::string& request) {
+    return !stopping && !ModulePaused(module) && MatchesAdbRootRequest(request, true);
+}
+
+bool MayApplyZnAdbRoot(const std::string& module, const std::string& request, bool enabled) {
+    return enabled ? MayPrepareAdbRoot(module, request)
+                   : !stopping && MatchesAdbRootRequest(request, false);
+}
+
+enum class AdbdConfirmation { Zn, BindMount };
+
+struct PendingAdbRoot {
+    AdbdConfirmation kind;
+    pid_t previous_pid;
+    std::string previous_start;
+    Clock::time_point deadline;
+};
+
+bool LegacyAdbdOverlayPresent() {
+    return access("/system/bin/adbd_real", F_OK) == 0 || errno != ENOENT;
+}
+
+bool StockAdbdReadyForZn(pid_t pid) {
+    if (LegacyAdbdOverlayPresent())
+        return false;
+    if (access("/apex/com.android.adbd", F_OK) != 0)
+        return errno == ENOENT;
+    return adbd_apex_mounts_stock() && (pid <= 0 || adbd_apex_running_stock(pid));
+}
+
+// An Off request must not depend on the ZN client coming back: ZN can stop
+// injecting adbd after repeated restarts, and a fresh adbd then never sends
+// READY. A new stock adbd started after the restart cannot install Sui hooks
+// while the request is Off (every handshake is denied), so the process and
+// mount state alone confirm the revocation.
+bool StockAdbdStartedAfter(const PendingAdbRoot& pending) {
+    const pid_t pid = AdbdServicePid();
+    if (pid <= 0)
+        return false;
+    const auto start = read_proc_start_time(pid);
+    if (start.empty())
+        return false;
+    if (pid == pending.previous_pid &&
+        (pending.previous_start.empty() || start == pending.previous_start))
+        return false;
+    return StockAdbdReadyForZn(pid) && AdbdServicePid() == pid &&
+           read_proc_start_time(pid) == start;
+}
+
+AdbRootResult StartZnAdbRoot(int listener, const std::string& module, const std::string& request,
+                             bool enabled, std::optional<PendingAdbRoot>& pending) {
+    if (enabled && listener < 0) {
+        LOGW("ADB root setting saved, but the ZN control socket is unavailable");
+        return AdbRootResult::Failed;
+    }
+    const pid_t previous_pid = AdbdServicePid();
+    const auto previous_start = previous_pid > 0 ? read_proc_start_time(previous_pid) : "";
+    if (!MayApplyZnAdbRoot(module, request, enabled))
+        return AdbRootResult::Deferred;
+    if (!enabled) {
+        const int reset_rc = RequestAdbdProperty("service.adb.root", "0");
+        if (reset_rc != 0) {
+            LOGW("ADB root revocation could not reset the root request: %d", reset_rc);
+            return AdbRootResult::Failed;
+        }
+    }
+    if (!MayApplyZnAdbRoot(module, request, enabled))
+        return AdbRootResult::Deferred;
+    if (enabled && !StockAdbdReadyForZn(0)) {
+        LOGW("ADB root ZN setup blocked: stock adbd mounts not confirmed");
+        return AdbRootResult::Failed;
+    }
+    if (!enabled && previous_pid <= 0) {
+        char service_state[PROP_VALUE_MAX]{};
+        if (__system_property_get("init.svc.adbd", service_state) > 0 &&
+            strcmp(service_state, "stopped") == 0 && AdbdServicePid() <= 0) {
+            LOGI("ADB root ZN hooks already absent because adbd is stopped");
+            return AdbRootResult::Applied;
+        }
+    }
+
+    // Exactly one restart for this request. A failed/ambiguous request or a
+    // missing acknowledgment must not cause another restart while still On.
+    const int rc = RequestAdbdProperty("ctl.restart", "adbd");
+    if (rc != 0) {
+        LOGW("ADB root setting saved, but the adbd restart failed: %d", rc);
+        return AdbRootResult::Failed;
+    }
+    // Revocation must request the restart even when its confirmation channel is unavailable.
+    if (listener < 0) {
+        LOGW("ADB root revocation restart requested, but the ZN control socket is unavailable");
+        return AdbRootResult::Failed;
+    }
+
+    pending = PendingAdbRoot{AdbdConfirmation::Zn, previous_pid, previous_start,
+                             Clock::now() + std::chrono::seconds(10)};
+    return AdbRootResult::Pending;
+}
+
+AdbRootResult PollZnAdbRoot(const PendingAdbRoot& pending, const AdbdControlResult& control,
+                            const std::string& module, const std::string& request, bool enabled) {
+    if (!MayApplyZnAdbRoot(module, request, enabled))
+        return AdbRootResult::Deferred;
+    const auto expected_decision =
+        enabled ? sui::adbd::control::Decision::Allow : sui::adbd::control::Decision::Deny;
+    const auto expected_ready = enabled ? sui::adbd::control::ReadyResult::HooksInstalled
+                                        : sui::adbd::control::ReadyResult::NoHooks;
+    const bool fresh =
+        control.pid != pending.previous_pid ||
+        (!pending.previous_start.empty() && control.start_time != pending.previous_start);
+    if (control.complete && fresh && control.request == request &&
+        control.decision == expected_decision && control.ready == expected_ready &&
+        AdbdServicePid() == control.pid &&
+        read_proc_start_time(control.pid) == control.start_time) {
+        LOGI("ADB root ZN %s confirmed for adbd pid=%d",
+             enabled ? "hook installation" : "hook removal", control.pid);
+        return AdbRootResult::Applied;
+    }
+    if (Clock::now() < pending.deadline)
+        return AdbRootResult::Pending;
+    if (!enabled && StockAdbdStartedAfter(pending)) {
+        LOGI("ADB root hook removal confirmed without ZN acknowledgment for adbd pid=%d",
+             AdbdServicePid());
+        return AdbRootResult::Applied;
+    }
+    LOGW("ADB root setting saved, but ZN hook state confirmation timed out");
+    return AdbRootResult::Failed;
+}
+
+bool IsAdbdRunningFromBackup(pid_t pid, bool apex_only, bool require_preload) {
+    if (pid <= 0)
+        return false;
+    const auto start = read_proc_start_time(pid);
+    return !start.empty() && adbd_running_from_backup(pid, apex_only, require_preload) &&
+           AdbdServicePid() == pid && read_proc_start_time(pid) == start;
+}
+
+AdbRootResult PollBindMountAdbRoot(const PendingAdbRoot& pending, const std::string& module,
+                                   const std::string& request) {
+    if (!MayPrepareAdbRoot(module, request))
+        return AdbRootResult::Deferred;
+    const pid_t pid = AdbdServicePid();
+    if ((pid != pending.previous_pid || (!pending.previous_start.empty() &&
+                                         read_proc_start_time(pid) != pending.previous_start)) &&
+        IsAdbdRunningFromBackup(pid, false, true)) {
+        LOGI("ADB root Bind Mount confirmed for adbd pid=%d", pid);
+        return AdbRootResult::Applied;
+    }
+    if (Clock::now() < pending.deadline)
+        return AdbRootResult::Pending;
+    LOGW("ADB root Bind Mount not confirmed after adbd restart");
+    return AdbRootResult::Failed;
+}
+
 // Adbd is often already running when service.sh executes. A successful
 // preparation therefore requires an adbd restart to pick up the backend.
-void PrepareAdbRoot(const std::string& module) {
-    const std::string once = std::string(kDataDir) + "/enable_adb_root_once";
-    const bool enabled = access(once.c_str(), F_OK) == 0 ||
-                         access((std::string(kDataDir) + "/enable_adb_root").c_str(), F_OK) == 0;
-    if (!enabled)
-        return;
-    unlink(once.c_str());
-    if (!CheckAdbPolicy(module))
-        LOGW("continuing optional adb root setup with unverified SELinux rules");
-    if (stopping)
-        return;
+AdbRootResult PrepareAdbRoot(int listener, const std::string& module, const std::string& request,
+                             std::optional<PendingAdbRoot>& pending) {
+    if (!MayPrepareAdbRoot(module, request))
+        return AdbRootResult::Deferred;
     const bool inject =
         access((std::string(kDataDir) + "/enable_adb_root_injection").c_str(), F_OK) == 0;
+    if (!CheckAdbPolicy(module))
+        LOGW("continuing optional adb root setup with unverified SELinux rules");
+    if (!MayPrepareAdbRoot(module, request))
+        return AdbRootResult::Deferred;
+    // Both backends restart adbd; start from a clean root request like Off -> On.
+    if (RequestAdbdProperty("service.adb.root", "0") != 0) {
+        LOGW("ADB root: could not reset the root request before restart");
+        return AdbRootResult::Retry;
+    }
+    if (inject) {
+        ScopedFd lock(
+            open("/data/adb/sui/adbd_setup.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+        if (lock.get() < 0 || flock(lock.get(), LOCK_EX | LOCK_NB) != 0)
+            return AdbRootResult::Retry;
+        // Switching from Bind Mount: detach its APEX overlay before the single
+        // restart into the ZN backend.
+        const auto mounts = inspect_adbd_apex_mounts();
+        if (mounts == AdbdApexMounts::Unknown) {
+            LOGW("ADB root: refusing to switch from unrecognized adbd APEX mounts");
+            return AdbRootResult::Retry;
+        }
+        if (mounts == AdbdApexMounts::Owned) {
+            LOGI("ADB root: switching to ZN, detaching APEX bind mounts");
+            if (!detach_adbd_apex_mounts()) {
+                LOGW("ADB root: could not detach APEX bind mounts before ZN setup");
+                return AdbRootResult::Retry;
+            }
+        }
+        return StartZnAdbRoot(listener, module, request, true, pending);
+    }
+
     std::string command = module + "/bin/adb_root";
-    char* args[] = {const_cast<char*>(command.c_str()), const_cast<char*>(module.c_str()),
-                    inject ? const_cast<char*>("--inject") : nullptr, nullptr};
+    char* args[] = {const_cast<char*>(command.c_str()), const_cast<char*>(module.c_str()), nullptr};
     bool already_prepared = false;
-    int rc = prepare_adb_root_main(inject ? 3 : 2, args, &already_prepared);
-    if (rc != 0)
-        LOGW("optional adb root initialization failed: %d", rc);
-    else if (!stopping) {
-        // If a previous supervisor died between mounting and requesting restart,
-        // adbd may still be executing the original APEX inode.
-        if (already_prepared && adbd_apex_running_from_backup()) {
-            LOGI("APEX adb root is already active; skipping adbd restart");
+    const int rc = prepare_adb_root_main(2, args, &already_prepared);
+    if (rc != 0) {
+        LOGW("ADB root bind mount preparation failed: %d", rc);
+        return AdbRootResult::Retry;
+    }
+    LOGI("ADB root bind mount preparation: already_prepared=%d", already_prepared);
+    if (!MayPrepareAdbRoot(module, request))
+        return AdbRootResult::Deferred;
+    // If a previous supervisor died between mounting and requesting restart,
+    // adbd may still be executing the original APEX inode.
+    const pid_t previous_pid = AdbdServicePid();
+    if (already_prepared && IsAdbdRunningFromBackup(previous_pid, true, !request.empty())) {
+        LOGI("APEX adb root is already active; skipping adbd restart");
+        return AdbRootResult::Applied;
+    }
+    const auto previous_start = previous_pid > 0 ? read_proc_start_time(previous_pid) : "";
+    const int request_rc = RequestAdbdProperty("ctl.restart", "adbd");
+    if (request_rc != 0) {
+        LOGW("could not request adbd restart after late-start setup: %d", request_rc);
+        return AdbRootResult::Retry;
+    }
+    LOGI("ADB root preparation: adbd restart request accepted");
+    if (request.empty())
+        return AdbRootResult::Done;
+    pending = PendingAdbRoot{AdbdConfirmation::BindMount, previous_pid, previous_start,
+                             Clock::now() + std::chrono::seconds(10)};
+    return AdbRootResult::Pending;
+}
+
+void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool resumed,
+                      std::optional<bool>& last_enabled, std::string& last_request,
+                      std::optional<Clock::time_point>& next_action, unsigned& attempts,
+                      std::optional<PendingAdbRoot>& pending, const AdbdControlResult& control,
+                      std::optional<AdbdControlSession>& session) {
+    constexpr unsigned kMaxAttempts = 5;
+    const auto enabled = ReadAdbRootEnabled();
+    if (!enabled)
+        return;
+
+    const auto request = ReadAdbRootRequest(*enabled);
+    if (last_enabled != enabled || last_request != request ||
+        (resumed && *enabled && attempts == kMaxAttempts)) {
+        LOGI("ADB root requested state: %s", *enabled ? "on" : "off");
+        last_enabled = enabled;
+        last_request = request;
+        next_action = Clock::now();
+        attempts = 0;
+        pending.reset();
+    }
+
+    AdbRootResult result;
+    if (pending) {
+        result = pending->kind == AdbdConfirmation::Zn
+                     ? PollZnAdbRoot(*pending, control, module, request, *enabled)
+                     : PollBindMountAdbRoot(*pending, module, request);
+        if (result == AdbRootResult::Pending)
+            return;
+        pending.reset();
+        if (result == AdbRootResult::Deferred && paused && *enabled)
+            next_action = Clock::now();
+    } else {
+        // An On request stays queued while paused. Still reconcile an explicit Off.
+        if (!next_action || (*enabled && paused) || Clock::now() < *next_action)
+            return;
+        result = *enabled ? PrepareAdbRoot(listener, module, request, pending)
+                          : RevokePreparedApexAdbRoot(listener, module, session);
+        if (!*enabled && result == AdbRootResult::Done)
+            result = StartZnAdbRoot(listener, module, request, false, pending);
+        if (result == AdbRootResult::Pending) {
+            next_action.reset();
             return;
         }
-        LOGI("optional adb root backend prepared (%s)", inject ? "ZN" : "bind mount");
-        pid_t pid = Spawn({"/system/bin/setprop", "ctl.restart", "adbd"});
-        if (pid <= 0 || WaitChild(pid, 5) != 0)
-            LOGW("could not request adbd restart after late-start setup");
+    }
+    // Legacy /system overlay revocation is not supported. Keep the old
+    // action for untracked callers without claiming it took effect.
+    if (!*enabled && !request.empty() && result == AdbRootResult::Applied &&
+        LegacyAdbdOverlayPresent()) {
+        LOGW("ADB root off not confirmed: legacy adbd overlay present or unreadable");
+        result = AdbRootResult::Failed;
+    }
+    if (result == AdbRootResult::Deferred)
+        return;
+    if (result != AdbRootResult::Retry) {
+        if (result == AdbRootResult::Applied || result == AdbRootResult::Failed)
+            PublishAdbRootApplyStatus(request, *enabled, result == AdbRootResult::Applied);
+        next_action.reset();
+        return;
+    }
+
+    if (++attempts < kMaxAttempts) {
+        const auto delay = std::chrono::seconds(1u << (attempts - 1));
+        next_action = Clock::now() + delay;
+    } else {
+        next_action.reset();
+        PublishAdbRootApplyStatus(request, *enabled, false);
+        LOGW("ADB root %s remains unresolved after %u attempts",
+             *enabled ? "preparation" : "revocation", attempts);
     }
 }
 
@@ -959,8 +1599,9 @@ int RunSupervisor(const std::string& module) {
 
     // Current-boot DEX paths are owned by system_server; remove only verified old ones.
     sui::legacy::PruneStaleDexRuntimes();
-    if (!stopping)
-        PrepareAdbRoot(module);
+    ScopedFd adbd_control(CreateAdbdControlSocket());
+    if (adbd_control.get() < 0)
+        PLOGE("create adbd ZN control socket");
     pid_t collector = -1;
     EnsureLogCollector(module, collector);
     Metadata ui = ReadMetadata(module + "/system_ui");
@@ -982,6 +1623,12 @@ int RunSupervisor(const std::string& module) {
         if (!StopNamedPair())
             LOGW("could not stop residual Sui servers while inactive");
     }
+    std::optional<bool> last_adb_root_enabled;
+    std::string last_adb_root_request;
+    std::optional<Clock::time_point> next_adb_root_action;
+    unsigned adb_root_attempts = 0;
+    std::optional<PendingAdbRoot> pending_adb_root;
+    std::optional<AdbdControlSession> adbd_session;
     bool resumed_pending = false;
     bool wait_tick_active = false;
     bool in_supervise = false;
@@ -996,6 +1643,7 @@ int RunSupervisor(const std::string& module) {
             pending_restarts.clear();
         } else {
             LOGI("Sui module enabled or removal cancelled; resuming servers");
+            resumed_pending = true;
             next_start = Clock::now();
             next_refresh = Clock::now();
             backoff = 1;
@@ -1128,6 +1776,12 @@ int RunSupervisor(const std::string& module) {
             continue;
         }
         update_pause();
+        const bool resumed = resumed_pending;
+        resumed_pending = false;
+        const auto adbd_result = ServeAdbdControl(adbd_control.get(), module, 0, adbd_session);
+        ReconcileAdbRoot(adbd_control.get(), module, paused, resumed, last_adb_root_enabled,
+                         last_adb_root_request, next_adb_root_action, adb_root_attempts,
+                         pending_adb_root, adbd_result, adbd_session);
         if (paused) {
             // Keep the lock and finish draining our children. Removing both
             // markers restarts the pair without another service.sh event.

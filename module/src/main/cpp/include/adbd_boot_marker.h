@@ -24,9 +24,10 @@
 
 namespace sui::adbd {
 
-// Unlike a persistent 'ready' file, the kernel boot ID prevents an adbd that
-// starts before service.sh from trusting the previous boot's injection state.
-inline bool CurrentBootMarker(char* buffer, size_t size) {
+inline constexpr char kBootMarkerPrefix[] = "v5:";
+
+// Reads the raw kernel boot UUID (36 characters, no marker prefix or newline).
+inline bool ReadBootUuid(char* buffer, size_t size) {
     char uuid[40]{};
     int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
@@ -40,9 +41,19 @@ inline bool CurrentBootMarker(char* buffer, size_t size) {
         return false;
     uuid[bytes] = '\0';
     uuid[strcspn(uuid, "\r\n")] = '\0';
-    if (strlen(uuid) != 36)
+    if (strlen(uuid) != 36 || size <= 36)
         return false;
-    int length = snprintf(buffer, size, "v5:%s\n", uuid);
+    memcpy(buffer, uuid, 37);
+    return true;
+}
+
+// Unlike a persistent 'ready' file, the kernel boot ID prevents an adbd that
+// starts before service.sh from trusting the previous boot's injection state.
+inline bool CurrentBootMarker(char* buffer, size_t size) {
+    char uuid[40]{};
+    if (!ReadBootUuid(uuid, sizeof(uuid)))
+        return false;
+    int length = snprintf(buffer, size, "%s%s\n", kBootMarkerPrefix, uuid);
     return length > 0 && static_cast<size_t>(length) < size;
 }
 

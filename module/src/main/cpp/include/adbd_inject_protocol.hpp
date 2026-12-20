@@ -28,6 +28,7 @@ enum class State : uint32_t {
     ApiAvailable,
     Loaded,
     Initializing,
+    Denied,
     Initialized,
     Failed,
     TimedOut,
@@ -38,7 +39,6 @@ enum class Failure : uint32_t {
     None,
     UnsupportedApi,
     MissingInterface,
-    MissingConfiguration,
     MissingExecutable,
     HookFailure,
     RollbackFailure,
@@ -74,6 +74,9 @@ class Protocol final {
     }
     bool Complete() {
         return Transition(State::Initializing, State::Initialized);
+    }
+    bool Deny() {
+        return Transition(State::Initializing, State::Denied);
     }
     bool Fail(Failure reason) {
         return FailFrom(State::Initializing, reason);
