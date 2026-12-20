@@ -33,6 +33,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <string>
@@ -454,14 +455,25 @@ void KillAndReapChild(pid_t pid) {
     }
 }
 
+// Set while RunSupervisor runs so helper waits keep handling module pause and
+// supervising the root/shell pair instead of freezing the main loop.
+std::function<void()> g_supervisor_wait_tick;
+
 int WaitChild(pid_t pid, unsigned timeout_seconds) {
     int status = 0;
-    for (unsigned i = 0; i < timeout_seconds * 10 && !stopping; ++i) {
+    const auto deadline = Clock::now() + std::chrono::seconds(timeout_seconds);
+    while (!stopping && Clock::now() < deadline) {
         pid_t ret = waitpid(pid, &status, WNOHANG);
         if (ret == pid)
             return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
         if (ret < 0 && errno != EINTR)
             return 1;
+        if (g_supervisor_wait_tick) {
+            g_supervisor_wait_tick();
+            // The tick is non-blocking, but count its time against the wait anyway.
+            if (Clock::now() >= deadline)
+                break;
+        }
         usleep(100000);
     }
     KillAndReapChild(pid);
@@ -546,23 +558,41 @@ bool ApplyMetadataResult(const std::string& module, Metadata& ui, Metadata& sett
 struct MetadataRefresh {
     pid_t pid = -1;
     std::chrono::steady_clock::time_point started;
+    bool cancelled = false;
 };
 
-void CancelMetadataRefresh(const std::string& module, MetadataRefresh& refresh) {
-    if (refresh.pid <= 0)
-        return;
-    const pid_t pid = refresh.pid;
-    LOGI("stopping Java metadata installer (pid=%d)", pid);
-    KillAndReapChild(pid);
-    refresh = {};
-    // Installer writes through per-process temporary files before renaming.
-    // A cancelled refresh must not leave those partial files behind.
+// Installer writes through per-process temporary files before renaming.
+// A cancelled refresh must not leave those partial files behind.
+void RemoveMetadataTempFiles(const std::string& module, pid_t pid) {
     const std::string suffix = ".new." + std::to_string(pid);
     unlink((module + "/system_ui" + suffix).c_str());
     unlink((module + "/settings" + suffix).c_str());
 }
 
+void CancelMetadataRefresh(const std::string& module, MetadataRefresh& refresh,
+                           bool during_wait = false) {
+    if (refresh.pid <= 0)
+        return;
+    const pid_t pid = refresh.pid;
+    if (during_wait) {
+        // A wait tick must not block in waitpid(); the main loop reaps it. Remember
+        // the cancellation so the eventual reap still drops the temp files even if
+        // the module is re-enabled before the main loop handles the pause.
+        if (!refresh.cancelled) {
+            refresh.cancelled = true;
+            LOGI("stopping Java metadata installer (pid=%d)", pid);
+            kill(pid, SIGKILL);
+        }
+        return;
+    }
+    LOGI("stopping Java metadata installer (pid=%d)", pid);
+    KillAndReapChild(pid);
+    RemoveMetadataTempFiles(module, pid);
+    refresh = {};
+}
+
 void StartMetadataRefresh(const std::string& module, MetadataRefresh& refresh) {
+    refresh = {};
     const std::string dex = "-Djava.class.path=" + module + "/sui.dex";
     refresh.pid = Spawn({"/system/bin/app_process", dex, "/system/bin", "--nice-name=sui_installer",
                          "rikka.sui.installer.Installer", module});
@@ -576,8 +606,8 @@ void StartMetadataRefresh(const std::string& module, MetadataRefresh& refresh) {
 
 // Return true only once the outstanding installer attempt has finished.
 bool PollMetadataRefresh(const std::string& module, MetadataRefresh& refresh, Metadata& ui,
-                         Metadata& settings, std::vector<PendingRestart>& pending,
-                         ServerPair& pair) {
+                         Metadata& settings, std::vector<PendingRestart>& pending, ServerPair& pair,
+                         bool during_wait = false) {
     if (refresh.pid <= 0)
         return false;
     int status = 0;
@@ -585,10 +615,14 @@ bool PollMetadataRefresh(const std::string& module, MetadataRefresh& refresh, Me
     if (result < 0 && errno == EINTR)
         return false;
     if (result == 0) {
-        if (std::chrono::steady_clock::now() - refresh.started < std::chrono::seconds(125))
+        if (std::chrono::steady_clock::now() - refresh.started < std::chrono::seconds(125) ||
+            during_wait)
             return false;
         LOGW("Java installer timed out (pid=%d)", refresh.pid);
         KillAndReapChild(refresh.pid);
+        RemoveMetadataTempFiles(module, refresh.pid);
+        refresh = {};
+        return true;
     } else if (result < 0) {
         PLOGE("waitpid installer pid=%d", refresh.pid);
     } else if (WIFSIGNALED(status)) {
@@ -596,7 +630,14 @@ bool PollMetadataRefresh(const std::string& module, MetadataRefresh& refresh, Me
     } else if (WIFEXITED(status)) {
         LOGI("Java installer pid=%d exit=%d", refresh.pid, WEXITSTATUS(status));
     }
-    int rc = result == refresh.pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    const pid_t pid = refresh.pid;
+    if (refresh.cancelled) {
+        // Reaped after a wait-tick cancel: drop partial files and keep validated metadata.
+        RemoveMetadataTempFiles(module, pid);
+        refresh = {};
+        return false;
+    }
+    int rc = result == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
     refresh.pid = -1;
     ApplyMetadataResult(module, ui, settings, rc, pending, pair);
     return true;
@@ -941,37 +982,30 @@ int RunSupervisor(const std::string& module) {
         if (!StopNamedPair())
             LOGW("could not stop residual Sui servers while inactive");
     }
-    while (!stopping || pair.pid > 0) {
-        if (stopping) {
-            // Keep the supervisor lock while the owned group drains. --stop may
-            // time out, but no replacement supervisor can start meanwhile.
-            CancelMetadataRefresh(module, refresh);
-            StopOwnedPair(pair);
-            if (pair.pid > 0)
-                sleep(1);
-            continue;
-        }
+    bool resumed_pending = false;
+    bool wait_tick_active = false;
+    bool in_supervise = false;
+
+    auto update_pause = [&]() {
         const bool now_paused = ModulePaused(module);
-        if (now_paused != paused) {
-            paused = now_paused;
-            if (paused) {
-                LOGI("Sui module disabled or pending removal; pausing servers");
-                pending_restarts.clear();
-            } else {
-                LOGI("Sui module enabled or removal cancelled; resuming servers");
-                next_start = Clock::now();
-                next_refresh = Clock::now();
-                backoff = 1;
-            }
-        }
+        if (now_paused == paused)
+            return;
+        paused = now_paused;
         if (paused) {
-            // Keep the lock and finish draining our children. Removing both
-            // markers restarts the pair without another service.sh event.
-            CancelMetadataRefresh(module, refresh);
-            StopOwnedPair(pair);
-            sleep(1);
-            continue;
+            LOGI("Sui module disabled or pending removal; pausing servers");
+            pending_restarts.clear();
+        } else {
+            LOGI("Sui module enabled or removal cancelled; resuming servers");
+            next_start = Clock::now();
+            next_refresh = Clock::now();
+            backoff = 1;
         }
+    };
+
+    auto supervise_servers = [&](bool during_wait) {
+        if (in_supervise)
+            return;
+        in_supervise = true;
         // A complete framework restart can occur between two valid marker reads.
         auto current = CurrentInjectedSystemServer();
         if (active_system_server.pid > 0 &&
@@ -982,18 +1016,18 @@ int RunSupervisor(const std::string& module) {
                  current.start_time.c_str());
             active_system_server = {};
             pending_restarts.clear();
-            CancelMetadataRefresh(module, refresh);
         }
         if (active_system_server.pid < 0) {
             // Finish draining the previous group before adopting a new handoff.
+            CancelMetadataRefresh(module, refresh, during_wait);
             StopOwnedPair(pair);
             if (current.pid < 0 && Clock::now() >= next_injection_log) {
                 LOGW("waiting for Zygisk injection in current system_server; not starting servers");
                 next_injection_log = Clock::now() + std::chrono::seconds(30);
             }
             if (current.pid < 0 || pair.pid > 0) {
-                sleep(1);
-                continue;
+                in_supervise = false;
+                return;
             }
             active_system_server = std::move(current);
             LOGI("system_server handoff pid=%d supervisor=%d missing=%s", active_system_server.pid,
@@ -1004,11 +1038,13 @@ int RunSupervisor(const std::string& module) {
             next_start = Clock::now();
             backoff = 1;
         }
-        if (PollMetadataRefresh(module, refresh, ui, settings, pending_restarts, pair))
+        if (PollMetadataRefresh(module, refresh, ui, settings, pending_restarts, pair, during_wait))
             next_refresh =
                 Clock::now() + std::chrono::seconds(ui.valid && settings.valid ? 300 : 30);
-        if (stopping)
-            continue;
+        if (stopping) {
+            in_supervise = false;
+            return;
+        }
         PollPendingRestarts(pending_restarts);
         if (refresh.pid < 0 && Clock::now() >= next_refresh) {
             StartMetadataRefresh(module, refresh);
@@ -1035,7 +1071,10 @@ int RunSupervisor(const std::string& module) {
             // A live launcher without both final app_process names is still starting.
             next_pair_check = Clock::now() + std::chrono::seconds(pair.running ? 5 : 1);
         }
-        if (!stopping && pair.pid < 0 && ui.valid && settings.valid && Clock::now() >= next_start) {
+        // Pair launches and the log collector can block on cleanup; defer them to the
+        // main loop so a wait tick never extends the wait timeout.
+        if (!during_wait && !stopping && pair.pid < 0 && ui.valid && settings.valid &&
+            Clock::now() >= next_start) {
             // Retire any named pair left by an older supervisor before owning a new launch.
             if (StopNamedPair() && !stopping) {
                 const std::string binary = module + "/bin/sui";
@@ -1049,13 +1088,58 @@ int RunSupervisor(const std::string& module) {
                 backoff = std::min(backoff * 2, 60u);
             }
         }
-        if (!stopping && Clock::now() >= next_log) {
-            EnsureLogCollector(module, collector);
+        if (!during_wait && !stopping && Clock::now() >= next_log) {
             next_log = Clock::now() + std::chrono::seconds(30);
+            EnsureLogCollector(module, collector);
+        }
+        in_supervise = false;
+    };
+
+    // WaitChild polls every 100 ms. Reuse those polls for pause handling and
+    // root/shell supervision so synchronous helper waits do not defer them.
+    auto wait_tick = [&]() {
+        if (wait_tick_active)
+            return;
+        wait_tick_active = true;
+        update_pause();
+        if (stopping) {
+            wait_tick_active = false;
+            return;
+        }
+        if (paused) {
+            // Draining a stopped pair advances one step per call.
+            CancelMetadataRefresh(module, refresh, true);
+            StopOwnedPair(pair);
+        } else {
+            supervise_servers(true);
+        }
+        wait_tick_active = false;
+    };
+    g_supervisor_wait_tick = wait_tick;
+
+    while (!stopping || pair.pid > 0) {
+        if (stopping) {
+            // Keep the supervisor lock while the owned group drains. --stop may
+            // time out, but no replacement supervisor can start meanwhile.
+            CancelMetadataRefresh(module, refresh);
+            StopOwnedPair(pair);
+            if (pair.pid > 0)
+                sleep(1);
+            continue;
+        }
+        update_pause();
+        if (paused) {
+            // Keep the lock and finish draining our children. Removing both
+            // markers restarts the pair without another service.sh event.
+            CancelMetadataRefresh(module, refresh);
+            StopOwnedPair(pair);
+        } else {
+            supervise_servers(false);
         }
         if (!stopping)
             sleep(1);
     }
+    g_supervisor_wait_tick = nullptr;
     CancelMetadataRefresh(module, refresh);
     KillAndReapChild(collector);
     return 0;
