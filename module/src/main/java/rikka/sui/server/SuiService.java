@@ -39,11 +39,13 @@ import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import androidx.annotation.NonNull;
@@ -77,6 +79,45 @@ import rikka.sui.util.UserHandleCompat;
 public class SuiService extends Service<SuiUserServiceManager, SuiClientManager, SuiConfigManager> {
 
     private static final long DELEGATED_PERMISSION_CALLBACK_TIMEOUT_MS = 5 * 60 * 1000L;
+    private static final long ADB_ROOT_APPLY_TIMEOUT_MS = 75_000L;
+
+    private static final class AdbRootApplyWorker {
+        private static final Handler HANDLER;
+
+        static {
+            HandlerThread thread = new HandlerThread("sui-adb-root-apply");
+            thread.start();
+            HANDLER = new Handler(thread.getLooper());
+        }
+    }
+
+    private void watchAdbRootApply(String request, boolean enabled, IBinder callback) {
+        Handler worker = AdbRootApplyWorker.HANDLER;
+        long deadline = SystemClock.elapsedRealtime() + ADB_ROOT_APPLY_TIMEOUT_MS;
+        worker.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!callback.isBinderAlive() || !configManager.isCurrentAdbRootRequest(request, enabled)) return;
+                Boolean applied = configManager.readAdbRootApplied(request);
+                if (applied == null) {
+                    // No final status yet: a timeout does not prove the request was rejected.
+                    if (SystemClock.elapsedRealtime() < deadline) worker.postDelayed(this, 100);
+                    return;
+                }
+                if (!configManager.isCurrentAdbRootRequest(request, enabled)) return;
+                Parcel payload = Parcel.obtain();
+                try {
+                    payload.writeInterfaceToken(AdbRootConstants.ADB_ROOT_RESULT_DESCRIPTOR);
+                    payload.writeInt(applied ? 1 : 0);
+                    callback.transact(IBinder.FIRST_CALL_TRANSACTION, payload, null, IBinder.FLAG_ONEWAY);
+                } catch (RemoteException ignored) {
+                    // The management process went away before the result was available.
+                } finally {
+                    payload.recycle();
+                }
+            }
+        });
+    }
 
     private static SuiService instance;
     private static String filesPath;
@@ -1638,6 +1679,54 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
             } catch (Throwable e) {
                 LOGGER.w(e, "updateGlobalSettings");
                 reply.writeException(new RuntimeException("Failed to update global settings", e));
+            }
+            return true;
+        }
+        if (code == AdbRootConstants.BINDER_TRANSACTION_getAdbRootConfirmedEnabled) {
+            data.enforceInterface(ShizukuApiConstants.BINDER_DESCRIPTOR);
+            try {
+                enforceManagerPermission("getAdbRootConfirmedEnabled");
+                if (shellMode) throw new IllegalStateException("ADB Root settings require the root server");
+                Boolean confirmed = configManager.getAdbRootConfirmedEnabled();
+                reply.writeNoException();
+                reply.writeInt(confirmed == null ? -1 : (confirmed ? 1 : 0));
+            } catch (Throwable e) {
+                LOGGER.w(e, "getAdbRootConfirmedEnabled");
+                reply.writeException(new RuntimeException("Failed to read ADB Root state", e));
+            }
+            return true;
+        }
+        if (code == AdbRootConstants.BINDER_TRANSACTION_setAdbRootZnInjection) {
+            data.enforceInterface(ShizukuApiConstants.BINDER_DESCRIPTOR);
+            try {
+                enforceManagerPermission("setAdbRootZnInjection");
+                if (shellMode) throw new IllegalStateException("ADB Root settings require the root server");
+                boolean enabled = data.readInt() != 0;
+                IBinder callback = data.readStrongBinder();
+                String request = configManager.setAdbRootZnInjection(enabled);
+                if (request != null && callback != null) watchAdbRootApply(request, true, callback);
+                reply.writeNoException();
+                reply.writeInt(request != null && callback != null ? 1 : 0);
+            } catch (Throwable e) {
+                LOGGER.w(e, "setAdbRootZnInjection");
+                reply.writeException(new RuntimeException("Failed to save ADB Root backend", e));
+            }
+            return true;
+        }
+        if (code == AdbRootConstants.BINDER_TRANSACTION_setAdbRootEnabled) {
+            data.enforceInterface(ShizukuApiConstants.BINDER_DESCRIPTOR);
+            try {
+                enforceManagerPermission("setAdbRootEnabled");
+                if (shellMode) throw new IllegalStateException("ADB Root settings require the root server");
+                boolean enabled = data.readInt() != 0;
+                IBinder callback = data.readStrongBinder();
+                String request = configManager.setAdbRootEnabled(enabled);
+                if (request != null && callback != null) watchAdbRootApply(request, enabled, callback);
+                reply.writeNoException();
+                reply.writeInt(request != null && callback != null ? 1 : 0);
+            } catch (Throwable e) {
+                LOGGER.w(e, "setAdbRootEnabled");
+                reply.writeException(new RuntimeException("Failed to save ADB Root settings", e));
             }
             return true;
         }

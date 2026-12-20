@@ -42,14 +42,16 @@ public class SuiConfigManager extends ConfigManager {
     private static final int FLAG_MONET_DISABLED = 1 << 1;
     public static final int FLAG_LEGACY_SHIZUKU_BINDER_COMPAT = 1 << 2;
     private static final int FLAG_KSU_NO_ESCAPE = 1 << 3;
-    private static final int FLAG_ADB_ROOT_ONCE = 1 << 4;
+    private static final int FLAG_RETIRED_ADB_ROOT_MODE = 1 << 4; // Ignore the old one-boot setting.
     private static final int FLAG_ADB_ROOT_ALWAYS = 1 << 5;
     private static final int FLAG_ADB_ROOT_ZN_INJECTION = 1 << 8;
     public static final int MASK_UI_APPEARANCE = (1 << 6) | (1 << 7);
     private static final File KSU_NO_ESCAPE_MARKER = new File("/data/adb/sui/ksu_no_escape");
-    private static final File ADB_ROOT_ONCE_MARKER = new File("/data/adb/sui/enable_adb_root_once");
     private static final File ADB_ROOT_ALWAYS_MARKER = new File("/data/adb/sui/enable_adb_root");
+    private static final File ADB_ROOT_OFF_REQUEST = new File("/data/adb/sui/adb_root_off_request");
     private static final File ADB_ROOT_ZN_INJECTION_MARKER = new File("/data/adb/sui/enable_adb_root_injection");
+    private static final File ADB_ROOT_APPLY_STATUS = new File("/data/adb/sui/adb_root_apply_status");
+    private static final File BOOT_ID = new File("/proc/sys/kernel/random/boot_id");
     private static final String LEGACY_SHELL_DIR = "/data/local/tmp/sui_shell";
     private static final String SHELL_BASE_DIR = "/data/local/tmp";
     private static final String SHELL_DIR_MARKER = "/data/adb/sui/shell_dir_name";
@@ -409,21 +411,48 @@ public class SuiConfigManager extends ConfigManager {
             } else {
                 flags &= ~FLAG_KSU_NO_ESCAPE;
             }
-            flags &= ~(FLAG_ADB_ROOT_ONCE | FLAG_ADB_ROOT_ALWAYS);
-            flags &= ~FLAG_ADB_ROOT_ZN_INJECTION;
+            flags &= ~(FLAG_RETIRED_ADB_ROOT_MODE | FLAG_ADB_ROOT_ALWAYS | FLAG_ADB_ROOT_ZN_INJECTION);
             if (ADB_ROOT_ZN_INJECTION_MARKER.exists()) {
                 flags |= FLAG_ADB_ROOT_ZN_INJECTION;
             }
             if (ADB_ROOT_ALWAYS_MARKER.exists()) {
                 flags |= FLAG_ADB_ROOT_ALWAYS;
-            } else if (ADB_ROOT_ONCE_MARKER.exists()) {
-                flags |= FLAG_ADB_ROOT_ONCE;
             }
             return flags;
         }
     }
 
     public synchronized void setGlobalSettings(int flags) {
+        setGlobalSettings(flags, null);
+    }
+
+    private static void writeAdbRootRequest(File marker, File parent, String request)
+            throws IOException, android.system.ErrnoException {
+        File temp = File.createTempFile(marker.getName() + ".", ".tmp", parent);
+        try {
+            android.system.Os.chmod(temp.getAbsolutePath(), 0600);
+            try (java.io.FileOutputStream output = new java.io.FileOutputStream(temp)) {
+                output.write((request + "\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            }
+            android.system.Os.rename(temp.getAbsolutePath(), marker.getAbsolutePath());
+        } finally {
+            temp.delete();
+        }
+    }
+
+    private void setGlobalSettings(int flags, @Nullable String adbRootRequest) {
+        flags &= ~FLAG_RETIRED_ADB_ROOT_MODE;
+        boolean enableAdbRootAlways = (flags & FLAG_ADB_ROOT_ALWAYS) != 0;
+        boolean enableZnInjection = (flags & FLAG_ADB_ROOT_ZN_INJECTION) != 0;
+        String request = adbRootRequest;
+        // Old callers have no request token: record one when switching the backend while
+        // enabled, or when clearing the flag so confirmation does not treat the change as
+        // a fresh install.
+        if (request == null
+                && ADB_ROOT_ALWAYS_MARKER.exists()
+                && (!enableAdbRootAlways || enableZnInjection != ADB_ROOT_ZN_INJECTION_MARKER.exists())) {
+            request = UUID.randomUUID().toString();
+        }
         boolean enableKsuNoEscape = (flags & FLAG_KSU_NO_ESCAPE) != 0;
         try {
             if (enableKsuNoEscape) {
@@ -442,42 +471,10 @@ public class SuiConfigManager extends ConfigManager {
             throw new IllegalStateException("Failed to update KernelSU no-escape setting", e);
         }
 
-        boolean enableAdbRootOnce = (flags & FLAG_ADB_ROOT_ONCE) != 0;
-        boolean enableAdbRootAlways = (flags & FLAG_ADB_ROOT_ALWAYS) != 0;
+        // Write the backend marker before the request marker so the supervisor
+        // never observes the new request together with the old backend.
         try {
-            File parent = ADB_ROOT_ALWAYS_MARKER.getParentFile();
-            if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                throw new java.io.IOException("cannot create " + parent);
-            }
-            if (enableAdbRootAlways) {
-                if (ADB_ROOT_ONCE_MARKER.exists() && !ADB_ROOT_ONCE_MARKER.delete()) {
-                    throw new java.io.IOException("cannot delete " + ADB_ROOT_ONCE_MARKER);
-                }
-                if (!ADB_ROOT_ALWAYS_MARKER.exists() && !ADB_ROOT_ALWAYS_MARKER.createNewFile()) {
-                    throw new java.io.IOException("cannot create " + ADB_ROOT_ALWAYS_MARKER);
-                }
-                android.system.Os.chmod(ADB_ROOT_ALWAYS_MARKER.getAbsolutePath(), 0600);
-            } else if (enableAdbRootOnce) {
-                if (ADB_ROOT_ALWAYS_MARKER.exists() && !ADB_ROOT_ALWAYS_MARKER.delete()) {
-                    throw new java.io.IOException("cannot delete " + ADB_ROOT_ALWAYS_MARKER);
-                }
-                if (!ADB_ROOT_ONCE_MARKER.exists() && !ADB_ROOT_ONCE_MARKER.createNewFile()) {
-                    throw new java.io.IOException("cannot create " + ADB_ROOT_ONCE_MARKER);
-                }
-                android.system.Os.chmod(ADB_ROOT_ONCE_MARKER.getAbsolutePath(), 0600);
-            } else {
-                if (ADB_ROOT_ONCE_MARKER.exists() && !ADB_ROOT_ONCE_MARKER.delete()) {
-                    throw new java.io.IOException("cannot delete " + ADB_ROOT_ONCE_MARKER);
-                }
-                if (ADB_ROOT_ALWAYS_MARKER.exists() && !ADB_ROOT_ALWAYS_MARKER.delete()) {
-                    throw new java.io.IOException("cannot delete " + ADB_ROOT_ALWAYS_MARKER);
-                }
-            }
-        } catch (java.io.IOException | android.system.ErrnoException e) {
-            throw new IllegalStateException("Failed to update adb root setting", e);
-        }
-        try {
-            if ((flags & FLAG_ADB_ROOT_ZN_INJECTION) != 0) {
+            if (enableZnInjection) {
                 File parent = ADB_ROOT_ZN_INJECTION_MARKER.getParentFile();
                 if (parent != null && !parent.exists() && !parent.mkdirs()) {
                     throw new java.io.IOException("cannot create " + parent);
@@ -492,7 +489,106 @@ public class SuiConfigManager extends ConfigManager {
         } catch (java.io.IOException | android.system.ErrnoException e) {
             throw new IllegalStateException("Failed to update ADB Root ZN injection setting", e);
         }
+
+        try {
+            File parent = ADB_ROOT_ALWAYS_MARKER.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                throw new java.io.IOException("cannot create " + parent);
+            }
+            if (enableAdbRootAlways) {
+                if (request != null) {
+                    writeAdbRootRequest(ADB_ROOT_ALWAYS_MARKER, parent, request);
+                } else if (!ADB_ROOT_ALWAYS_MARKER.exists()) {
+                    if (!ADB_ROOT_ALWAYS_MARKER.createNewFile()) {
+                        throw new java.io.IOException("cannot create " + ADB_ROOT_ALWAYS_MARKER);
+                    }
+                }
+                ADB_ROOT_OFF_REQUEST.delete();
+                android.system.Os.chmod(ADB_ROOT_ALWAYS_MARKER.getAbsolutePath(), 0600);
+            } else {
+                if (request != null) {
+                    // The supervisor sees the OFF request at the same time as the ON marker disappears.
+                    writeAdbRootRequest(ADB_ROOT_OFF_REQUEST, parent, request);
+                } else if (ADB_ROOT_ALWAYS_MARKER.exists()) {
+                    ADB_ROOT_OFF_REQUEST.delete();
+                }
+                if (ADB_ROOT_ALWAYS_MARKER.exists() && !ADB_ROOT_ALWAYS_MARKER.delete()) {
+                    ADB_ROOT_OFF_REQUEST.delete();
+                    throw new IOException("cannot delete " + ADB_ROOT_ALWAYS_MARKER);
+                }
+            }
+        } catch (java.io.IOException | android.system.ErrnoException e) {
+            throw new IllegalStateException("Failed to update adb root setting", e);
+        }
         update(UID_GLOBAL_SETTINGS, 0xFFFFFFFF, flags | FLAG_GLOBAL_SETTINGS_INITIALIZED);
+    }
+
+    @Nullable private static String readRequestMarker(boolean enabled) {
+        File marker = enabled ? ADB_ROOT_ALWAYS_MARKER : ADB_ROOT_OFF_REQUEST;
+        try (BufferedReader reader = new BufferedReader(new FileReader(marker))) {
+            String request = reader.readLine();
+            if (request == null || request.isEmpty() || reader.readLine() != null) return null;
+            return request;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    @Nullable public synchronized String setAdbRootEnabled(boolean enabled) {
+        int current = getGlobalSettings();
+        String request = UUID.randomUUID().toString();
+        if (((current & FLAG_ADB_ROOT_ALWAYS) != 0) == enabled) {
+            String existing = readRequestMarker(enabled);
+            if (existing != null && Boolean.TRUE.equals(readAdbRootApplied(existing))) return null;
+        }
+        setGlobalSettings(enabled ? current | FLAG_ADB_ROOT_ALWAYS : current & ~FLAG_ADB_ROOT_ALWAYS, request);
+        return request;
+    }
+
+    /**
+     * Saves the backend selection. While ADB Root is enabled this becomes a new request so the
+     * supervisor switches backend; returns the request token, or null when no apply is needed.
+     */
+    @Nullable public synchronized String setAdbRootZnInjection(boolean enabled) {
+        int current = getGlobalSettings();
+        if (((current & FLAG_ADB_ROOT_ZN_INJECTION) != 0) == enabled) return null;
+        boolean rootEnabled = (current & FLAG_ADB_ROOT_ALWAYS) != 0;
+        String request = rootEnabled ? UUID.randomUUID().toString() : null;
+        setGlobalSettings(
+                enabled ? current | FLAG_ADB_ROOT_ZN_INJECTION : current & ~FLAG_ADB_ROOT_ZN_INJECTION, request);
+        return request;
+    }
+
+    @Nullable public synchronized Boolean getAdbRootConfirmedEnabled() {
+        boolean enabled = ADB_ROOT_ALWAYS_MARKER.exists();
+        String request = readRequestMarker(enabled);
+        // Missing or unreadable request token (fresh state, legacy caller, corrupt marker)
+        // cannot confirm any state.
+        if (request == null) return null;
+        // Only an active status confirms the saved state; "failed" does not confirm the opposite.
+        return Boolean.TRUE.equals(readAdbRootApplied(request)) ? Boolean.valueOf(enabled) : null;
+    }
+
+    synchronized boolean isCurrentAdbRootRequest(String request, boolean enabled) {
+        if (!enabled && ADB_ROOT_ALWAYS_MARKER.exists()) return false;
+        return request.equals(readRequestMarker(enabled));
+    }
+
+    @Nullable Boolean readAdbRootApplied(String request) {
+        try (BufferedReader boot = new BufferedReader(new FileReader(BOOT_ID));
+                BufferedReader result = new BufferedReader(new FileReader(ADB_ROOT_APPLY_STATUS))) {
+            String bootId = boot.readLine();
+            if (bootId == null
+                    || !"v1".equals(result.readLine())
+                    || !request.equals(result.readLine())
+                    || !bootId.equals(result.readLine())) return null;
+            String status = result.readLine();
+            if (result.readLine() != null) return null;
+            if ("active".equals(status)) return true;
+            if ("failed".equals(status)) return false;
+        } catch (IOException ignored) {
+        }
+        return null;
     }
 
     public synchronized boolean updateGlobalSettings(int mask, int value) {

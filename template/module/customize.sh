@@ -175,6 +175,7 @@ rm -f /data/adb/sui/starter
 rm -f /data/adb/sui/sui.dex
 rm -f /data/adb/sui/sui.dex.new
 rm -f /data/adb/sui/sui_wrapper
+rm -f /data/adb/sui/enable_adb_root_once
 
 if [ "$(grep_prop ro.maple.enable)" == "1" ]; then
   ui_print "- Add ro.maple.enable=0"
