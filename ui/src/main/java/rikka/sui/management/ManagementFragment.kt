@@ -212,6 +212,7 @@ class ManagementFragment : AppFragment() {
                         overflowItem.setIcon(R.drawable.ic_more_vert_material_24)
                     }
                     requireActivity().findViewById<View>(R.id.toolbar)?.post {
+                        if (!isAdded || _binding?.root !== view) return@post
                         val searchButtonView = requireActivity().findViewById<View>(R.id.action_search)
                         if (searchButtonView != null && !materialUi) {
                             searchButtonView.background = ContextCompat.getDrawable(requireContext(), R.drawable.miuix_action_icon_bg)
