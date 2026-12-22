@@ -143,6 +143,8 @@ class ManagementFragment : AppFragment() {
         indicator.alpha = fraction.coerceAtLeast(0.15f)
     }
 
+    private fun Lifecycle.canHandleMenu(anchor: View): Boolean = currentState.isAtLeast(Lifecycle.State.RESUMED) && anchor.isAttachedToWindow
+
     private fun PopupMenu.showForUi(
         anchorView: View,
         trailingCheckIds: Set<Int> = emptySet(),
@@ -186,6 +188,7 @@ class ManagementFragment : AppFragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        val menuLifecycle = viewLifecycleOwner.lifecycle
         val menuHost: MenuHost = requireActivity()
         menuHost.addMenuProvider(
             object : MenuProvider {
@@ -199,6 +202,7 @@ class ManagementFragment : AppFragment() {
                     searchView.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
                         override fun onQueryTextSubmit(query: String?): Boolean = false
                         override fun onQueryTextChange(newText: String?): Boolean {
+                            if (menuLifecycle.currentState == Lifecycle.State.DESTROYED) return true
                             if (!isSearchViewInitialized && newText.isNullOrEmpty()) {
                                 isSearchViewInitialized = true
                                 return true
@@ -211,7 +215,8 @@ class ManagementFragment : AppFragment() {
                     if (materialUi) {
                         overflowItem.setIcon(R.drawable.ic_more_vert_material_24)
                     }
-                    requireActivity().findViewById<View>(R.id.toolbar)?.post {
+                    val toolbar = requireActivity().findViewById<View>(R.id.toolbar) ?: return
+                    toolbar.post {
                         if (!isAdded || _binding?.root !== view) return@post
                         val searchButtonView = requireActivity().findViewById<View>(R.id.action_search)
                         if (searchButtonView != null && !materialUi) {
@@ -228,11 +233,12 @@ class ManagementFragment : AppFragment() {
                                 overflowButtonView.setOnTouchListener(MiuixPressHelper())
                             }
                             overflowButtonView.setOnClickListener { anchorView ->
-                                showOverflowPopupMenu(anchorView)
+                                if (menuLifecycle.canHandleMenu(anchorView)) showOverflowPopupMenu(anchorView)
                             }
                         } else {
                             overflowItem.setOnMenuItemClickListener {
-                                showOverflowPopupMenu(requireActivity().findViewById(R.id.toolbar))
+                                if (!menuLifecycle.canHandleMenu(toolbar)) return@setOnMenuItemClickListener false
+                                showOverflowPopupMenu(toolbar)
                                 true
                             }
                         }
@@ -265,7 +271,8 @@ class ManagementFragment : AppFragment() {
 
         if (materialUi) binding.pullToRefreshIndicator.isGone = true
 
-        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { root, insets ->
+            if (_binding?.root !== root) return@setOnApplyWindowInsetsListener insets
             val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
 
             val basePaddingBottom = if (navBars.bottom > 0) (32f * density).toInt() else (16f * density).toInt()
@@ -307,7 +314,7 @@ class ManagementFragment : AppFragment() {
             this.setItemViewCacheSize(20)
             this.recycledViewPool.setMaxRecycledViews(0, 20)
             EdgeDragFastScroller(this) {
-                cancelRefreshForFastScroll()
+                if (_binding?.list === this) cancelRefreshForFastScroll()
             }
         }
 
@@ -341,13 +348,14 @@ class ManagementFragment : AppFragment() {
             return
         }
 
+        val menuLifecycle = viewLifecycleOwner.lifecycle
         val popupMenu = PopupMenu(popupContext(overflow = true), anchorView, Gravity.END)
         if (!materialUi) overflowPopupMenu = popupMenu
         popupMenu.inflate(R.menu.overflow_popup_menu)
 
         anchorView.isActivated = true
         popupMenu.setOnDismissListener {
-            if (!materialUi) MiuixPopupDimOverlay.hide()
+            if (menuLifecycle.currentState != Lifecycle.State.DESTROYED) MiuixPopupDimOverlay.hide()
             anchorView.isActivated = false
             lastPopupDismissTime = SystemClock.elapsedRealtime()
             if (overflowPopupMenu === popupMenu) {
@@ -459,6 +467,7 @@ class ManagementFragment : AppFragment() {
         }
 
         popupMenu.setOnMenuItemClickListener { menuItem ->
+            if (!menuLifecycle.canHandleMenu(anchorView)) return@setOnMenuItemClickListener false
             when (menuItem.itemId) {
                 R.id.action_filter_shizuku -> {
                     val newState = !viewModel.showOnlyShizukuApps
@@ -573,6 +582,7 @@ class ManagementFragment : AppFragment() {
     }
 
     private fun showUiStyleOptionsMenu(anchorView: View) {
+        val menuLifecycle = viewLifecycleOwner.lifecycle
         val popupMenu = PopupMenu(popupContext(overflow = true), anchorView, Gravity.END)
         popupMenu.inflate(R.menu.ui_style_options_menu)
         val selectedId = if (materialUi) R.id.action_ui_material else R.id.action_ui_miuix
@@ -590,10 +600,11 @@ class ManagementFragment : AppFragment() {
         anchorView.isActivated = true
         if (!materialUi) MiuixPopupDimOverlay.show(requireActivity())
         popupMenu.setOnDismissListener {
-            if (!materialUi) MiuixPopupDimOverlay.hide()
+            if (menuLifecycle.currentState != Lifecycle.State.DESTROYED) MiuixPopupDimOverlay.hide()
             anchorView.isActivated = false
         }
         popupMenu.setOnMenuItemClickListener { item ->
+            if (!menuLifecycle.canHandleMenu(anchorView)) return@setOnMenuItemClickListener false
             val style = when (item.itemId) {
                 R.id.action_ui_miuix -> UiStyleSettings.MIUIX
                 R.id.action_ui_material -> UiStyleSettings.MATERIAL
@@ -618,12 +629,13 @@ class ManagementFragment : AppFragment() {
     }
 
     private fun showAdbRootOptionsMenu(anchorView: View) {
+        val menuLifecycle = viewLifecycleOwner.lifecycle
         val popupMenu = PopupMenu(popupContext(overflow = true), anchorView, Gravity.END)
         popupMenu.inflate(R.menu.adb_root_options_menu)
 
         anchorView.isActivated = true
         popupMenu.setOnDismissListener {
-            if (!materialUi) MiuixPopupDimOverlay.hide()
+            if (menuLifecycle.currentState != Lifecycle.State.DESTROYED) MiuixPopupDimOverlay.hide()
             anchorView.isActivated = false
         }
         if (!materialUi) MiuixPopupDimOverlay.show(requireActivity())
@@ -658,6 +670,7 @@ class ManagementFragment : AppFragment() {
         }
 
         popupMenu.setOnMenuItemClickListener { item ->
+            if (!menuLifecycle.canHandleMenu(anchorView)) return@setOnMenuItemClickListener false
             if (item.itemId == R.id.adb_root_zn_injection) {
                 val context = requireContext()
                 viewModel.toggleAdbRootZnInjection { success ->
@@ -689,12 +702,13 @@ class ManagementFragment : AppFragment() {
     }
 
     private fun showBatchOptionsMenu(anchorView: View) {
+        val menuLifecycle = viewLifecycleOwner.lifecycle
         val popupMenu = PopupMenu(popupContext(overflow = true), anchorView, Gravity.END)
         popupMenu.inflate(R.menu.batch_options_menu)
 
         anchorView.isActivated = true
         popupMenu.setOnDismissListener {
-            if (!materialUi) MiuixPopupDimOverlay.hide()
+            if (menuLifecycle.currentState != Lifecycle.State.DESTROYED) MiuixPopupDimOverlay.hide()
             anchorView.isActivated = false
         }
         if (!materialUi) MiuixPopupDimOverlay.show(requireActivity())
@@ -740,6 +754,7 @@ class ManagementFragment : AppFragment() {
             }
         }
         popupMenu.setOnMenuItemClickListener { item ->
+            if (!menuLifecycle.canHandleMenu(anchorView)) return@setOnMenuItemClickListener false
             val targetMode = when (item.itemId) {
                 R.id.batch_allow -> SuiConfig.FLAG_ALLOWED
                 R.id.batch_allow_shell -> SuiConfig.FLAG_ALLOWED_SHELL
@@ -941,6 +956,10 @@ class ManagementFragment : AppFragment() {
             binding.list.removeOnItemTouchListener(materialPullToRefresh)
             materialPullToRefresh.finishRefresh()
         }
+        overflowPopupMenu?.dismiss()
+        overflowPopupMenu = null
+        materialOverflowPopup?.dismiss()
+        materialOverflowPopup = null
         super.onDestroyView()
         MiuixPopupDimOverlay.cleanUp()
         _binding = null
