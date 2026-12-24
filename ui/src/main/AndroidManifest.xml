@@ -17,4 +17,6 @@
   ~ Copyright (c) 2026 Sui Contributors
   -->
 
-<manifest />
+<manifest xmlns:tools="http://schemas.android.com/tools">
+    <uses-sdk tools:overrideLibrary="androidx.core,androidx.core.ktx" />
+</manifest>
