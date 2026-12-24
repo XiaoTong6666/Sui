@@ -71,7 +71,6 @@ import rikka.sui.util.AppLaunchUtils;
 import rikka.sui.util.BridgeConstants;
 import rikka.sui.util.OsUtils;
 import rikka.sui.util.SystemPackages;
-import rikka.sui.util.SystemPackages.SystemPackage;
 import rikka.sui.util.UserHandleCompat;
 
 @OptIn(markerClass = androidx.core.os.BuildCompat.PrereleaseSdkCheck.class)
@@ -121,6 +120,8 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
 
     private static SuiService instance;
     private static String filesPath;
+    private static String shellFilesPath;
+    private static boolean ksuNoEscapeUnsupported;
     private static boolean shellMode = false;
     private final Object uidSyncLock = new Object();
     private final Runnable retryUidSync = () -> syncUidsToSystemServer();
@@ -479,13 +480,23 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
         return filesPath;
     }
 
-    public static void main(String filesPath, boolean isShell) {
+    public static String getShellFilesPath() {
+        return shellFilesPath;
+    }
+
+    public static boolean isKsuNoEscapeUnsupported() {
+        return ksuNoEscapeUnsupported;
+    }
+
+    public static void main(String filesPath, String shellFilesPath, boolean isShell, boolean ksuNoEscapeUnsupported) {
         LOGGER.i("starting server (isShell=%b)...", isShell);
 
         RishConfig.setLibraryPath(System.getProperty("sui.library.path"));
 
         SuiService.filesPath = filesPath;
+        SuiService.shellFilesPath = shellFilesPath;
         SuiService.shellMode = isShell;
+        SuiService.ksuNoEscapeUnsupported = ksuNoEscapeUnsupported;
 
         Looper.prepareMainLooper();
         if (!isShell && !SuiDatabase.initialize()) {
@@ -1004,18 +1015,21 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
         mainHandler.postDelayed(callback, DELEGATED_PERMISSION_CALLBACK_TIMEOUT_MS);
     }
 
-    private SystemPackage waitForPackageMetadata(String name, String fileName) {
+    private SystemPackages.PackageSet waitForPackages() {
+        String directory = shellMode ? filesPath : ServerConstants.DATA_DIR;
         while (true) {
-            SystemPackage systemPackage = SystemPackages.readPackageMetadata(filesPath, fileName);
-            if (systemPackage != null) {
+            SystemPackages.PackageSet packages = SystemPackages.readPackages(directory);
+            if (packages != null) {
                 LOGGER.i(
-                        "%s package is %s (uid=%d, process=%s)",
-                        name, systemPackage.packageName, systemPackage.uid, systemPackage.processName);
-                return systemPackage;
+                        "SystemUI package is %s (uid=%d, process=%s)",
+                        packages.systemUi.packageName, packages.systemUi.uid, packages.systemUi.processName);
+                LOGGER.i(
+                        "Settings package is %s (uid=%d, process=%s)",
+                        packages.settings.packageName, packages.settings.uid, packages.settings.processName);
+                return packages;
             }
 
-            LOGGER.w("can't read %s package metadata, wait 1s", name);
-
+            LOGGER.w("can't read package metadata, wait 1s");
             try {
                 //noinspection BusyWait
                 Thread.sleep(1000);
@@ -1075,12 +1089,11 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
         clientManager = getClientManager();
         userServiceManager = getUserServiceManager();
 
-        SystemPackage systemUi = waitForPackageMetadata("SystemUI", SystemPackages.SYSTEM_UI_METADATA_FILE);
-        SystemPackage settings = waitForPackageMetadata("Settings", SystemPackages.SETTINGS_METADATA_FILE);
-        systemUiPackageName = systemUi.packageName;
-        systemUiUid = systemUi.uid;
-        settingsPackageName = settings.packageName;
-        settingsUid = settings.uid;
+        SystemPackages.PackageSet packages = waitForPackages();
+        systemUiPackageName = packages.systemUi.packageName;
+        systemUiUid = packages.systemUi.uid;
+        settingsPackageName = packages.settings.packageName;
+        settingsUid = packages.settings.uid;
 
         // Skip root-only setup when running as shell server
         if (!shellMode) {

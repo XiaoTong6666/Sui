@@ -34,9 +34,10 @@ public class SuiDatabase {
 
     private SuiDatabase() {}
 
-    private static final String DATABASE_PATH = "/data/adb/sui/sui.db";
+    private static final String DATABASE_PATH = ServerConstants.DATABASE_PATH;
     private static final String[] DATABASE_FILE_SUFFIXES = {"", "-journal", "-shm", "-wal"};
     private static final String UID_CONFIG_TABLE = "uid_configs";
+    private static final String METADATA_TABLE = "metadata";
     private static SQLiteDatabase databaseInternal;
 
     private static void checkDatabase(SQLiteDatabase database) {
@@ -122,6 +123,7 @@ public class SuiDatabase {
             database = SQLiteDataBaseRemoteCompat.openDatabase(DATABASE_PATH);
             checkDatabase(database);
             database.execSQL("CREATE TABLE IF NOT EXISTS uid_configs(uid INTEGER PRIMARY KEY, flags INTEGER);");
+            database.execSQL("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);");
         } catch (RuntimeException e) {
             boolean corrupt = isDatabaseCorrupt(e);
             ServerConstants.LOGGER.e(e, corrupt ? "database corrupted" : "create database");
@@ -209,5 +211,40 @@ public class SuiDatabase {
         String selection = "uid=?";
         String[] selectionArgs = new String[] {String.valueOf(uid)};
         database.delete(UID_CONFIG_TABLE, selection, selectionArgs);
+    }
+
+    @Nullable public static String getMetadata(String key) {
+        SQLiteDatabase database = getDatabase();
+        if (database == null) {
+            return null;
+        }
+
+        try (Cursor cursor =
+                database.query(METADATA_TABLE, new String[] {"value"}, "key=?", new String[] {key}, null, null, null)) {
+            return cursor != null && cursor.moveToFirst() ? cursor.getString(0) : null;
+        } catch (RuntimeException e) {
+            ServerConstants.LOGGER.w(e, "Failed to read metadata %s", key);
+            return null;
+        }
+    }
+
+    public static void putMetadataIfMissingOrEmpty(String key, String value) {
+        SQLiteDatabase database = getDatabase();
+        if (database == null) {
+            return;
+        }
+
+        try {
+            ContentValues values = new ContentValues();
+            values.put("key", key);
+            values.put("value", value);
+            if (database.insertWithOnConflict(METADATA_TABLE, (String) null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                    == -1) {
+                values.remove("key");
+                database.update(METADATA_TABLE, values, "key=? AND value=''", new String[] {key});
+            }
+        } catch (RuntimeException e) {
+            ServerConstants.LOGGER.w(e, "Failed to write metadata %s", key);
+        }
     }
 }

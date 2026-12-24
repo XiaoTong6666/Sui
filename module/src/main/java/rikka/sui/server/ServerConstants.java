@@ -25,6 +25,11 @@ public class ServerConstants {
 
     public static final Logger LOGGER = new Logger("SuiServer");
 
+    public static final String DATA_DIR = "/data/adb/sui";
+    public static final String DATABASE_PATH = DATA_DIR + "/sui.db";
+    public static final String SETTINGS_CONF = DATA_DIR + "/settings.conf";
+    public static final String ADB_ROOT_APPLY_STATUS = DATA_DIR + "/adb_root_apply_status";
+
     public static final int BINDER_TRANSACTION_getApplications = 10001;
     public static final int BINDER_TRANSACTION_showManagement = 10002;
     public static final int BINDER_TRANSACTION_openApk = 10003;

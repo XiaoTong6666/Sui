@@ -83,7 +83,7 @@ Sui 按 UID 保存应用的显式权限状态。在管理界面点击一个应�
 
 Sui 提供交互式 shell。
 
-由于 Sui 不会向 `PATH` 写入文件，所以需要手动复制所需文件。你可以参考 `/data/adb/sui/post-install.example.sh` 学习如何自动完成这一步。
+由于 Sui 不会向 `PATH` 写入文件，所以需要手动复制所需文件。你可以参考 `/data/adb/modules/zygisk-sui/post-install.example.sh` 学习如何自动完成这一步。
 
 文件正确复制后，就可以使用 `rish` 作为 `sh` 来启动交互式 shell。
 

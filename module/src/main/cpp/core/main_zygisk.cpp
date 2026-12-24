@@ -206,7 +206,7 @@ static bool RecordSystemServerInjection(pid_t pid) {
     if (boot_id.empty() || start_time.empty())
         return false;
 
-    const std::string path = SYSTEM_SERVER_ZYGISK_MARKER;
+    const std::string path = SUI_SYSTEM_SERVER_ZYGISK_MARKER;
     const std::string temporary = path + "." + std::to_string(pid);
     int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
@@ -251,48 +251,67 @@ static bool ReadLine(const uint8_t* bytes, size_t size, size_t& offset, char* va
     return true;
 }
 
-static bool ReadApplicationInfo(const char* name, AppIdentity& identity) {
-    char buf[PATH_MAX];
-    snprintf(buf, PATH_MAX, "/data/adb/modules/%s/%s", ZYGISK_MODULE_ID, name);
-    auto file = Buffer(buf);
-    auto bytes = file.data();
-    auto size = file.size();
-    if (bytes == nullptr || size == 0) {
-        LOGW("ReadApplicationInfo: failed to read %s", buf);
-        return false;
-    }
-
+static bool ReadApplicationIdentity(const uint8_t* bytes, size_t size, size_t& offset,
+                                    const char* path, AppIdentity& identity) {
+    char package[kProcessNameMax]{};
     char uid_string[32]{};
-    size_t offset = 0;
-    if (!ReadLine(bytes, size, offset, identity.package, sizeof(identity.package)) ||
+    char process[kProcessNameMax]{};
+    if (!ReadLine(bytes, size, offset, package, sizeof(package)) ||
         !ReadLine(bytes, size, offset, uid_string, sizeof(uid_string)) ||
-        !ReadLine(bytes, size, offset, identity.process, sizeof(identity.process))) {
-        LOGW("ReadApplicationInfo: invalid data in %s", buf);
+        !ReadLine(bytes, size, offset, process, sizeof(process))) {
         return false;
     }
-
     char* end = nullptr;
     errno = 0;
     unsigned long uid = strtoul(uid_string, &end, 10);
     if (errno != 0 || end == uid_string || *end != '\0' ||
         uid > std::numeric_limits<uid_t>::max()) {
-        LOGW("ReadApplicationInfo: invalid uid in %s", buf);
+        LOGW("ReadApplicationInfos: invalid uid in %s", path);
         return false;
     }
+    CopyString(identity.package, sizeof(identity.package), package);
+    CopyString(identity.process, sizeof(identity.process), process);
     identity.uid = static_cast<uid_t>(uid);
+    return true;
+}
+
+static bool ReadApplicationInfos(AppIdentity& manager_identity, AppIdentity& settings_identity) {
+    const char* path = SUI_PACKAGES_FILE;
+    auto file = Buffer(path);
+    auto bytes = file.data();
+    auto size = file.size();
+    if (bytes == nullptr || size == 0) {
+        LOGW("ReadApplicationInfos: failed to read %s", path);
+        return false;
+    }
+
+    char version[16]{};
+    char tag[32]{};
+    size_t offset = 0;
+    AppIdentity manager_identity_new{}, settings_identity_new{};
+    if (!ReadLine(bytes, size, offset, version, sizeof(version)) || strcmp(version, "v1") != 0 ||
+        !ReadLine(bytes, size, offset, tag, sizeof(tag)) ||
+        strcmp(tag, MANAGER_APPLICATION_INFO) != 0 ||
+        !ReadApplicationIdentity(bytes, size, offset, path, manager_identity_new) ||
+        !ReadLine(bytes, size, offset, tag, sizeof(tag)) ||
+        strcmp(tag, SETTINGS_APPLICATION_INFO) != 0 ||
+        !ReadApplicationIdentity(bytes, size, offset, path, settings_identity_new) ||
+        offset != size) {
+        LOGW("ReadApplicationInfos: invalid data in %s", path);
+        return false;
+    }
+    manager_identity = manager_identity_new;
+    settings_identity = settings_identity_new;
     return true;
 }
 
 static void RefreshApplicationInfo(AppIdentity& manager_snapshot, AppIdentity& settings_snapshot) {
     std::lock_guard lock(identity_mutex);
 
-    AppIdentity identity;
-    if (ReadApplicationInfo(MANAGER_APPLICATION_INFO, identity)) {
-        manager = identity;
-    }
-    identity = {};
-    if (ReadApplicationInfo(SETTINGS_APPLICATION_INFO, identity)) {
-        settings = identity;
+    AppIdentity manager_identity{}, settings_identity{};
+    if (ReadApplicationInfos(manager_identity, settings_identity)) {
+        manager = manager_identity;
+        settings = settings_identity;
     }
 
     manager_snapshot = manager;

@@ -24,6 +24,7 @@
 #include <sys/mount.h>
 #define SUI_LOG_COMPONENT "Adbd"
 #include <logging.h>
+#include <config.h>
 #include <string_view>
 
 using namespace std::literals::string_view_literals;
@@ -36,13 +37,13 @@ int main(int argc, char** argv) {
     const char* adbd_real;
 
     char root_seclabel_value[128] = "u:r:su:s0";
-    if (FILE* fp = fopen("/data/adb/sui/seclabel", "re")) {
+    if (FILE* fp = fopen(SUI_SECLABEL_FILE, "re")) {
         if (fgets(root_seclabel_value, sizeof(root_seclabel_value), fp)) {
             root_seclabel_value[strcspn(root_seclabel_value, "\r\n")] = '\0';
         }
         fclose(fp);
     } else {
-        PLOGE("fopen /data/adb/sui/seclabel");
+        PLOGE("fopen %s", SUI_SECLABEL_FILE);
     }
 
     auto apex = "/apex/"sv;

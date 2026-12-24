@@ -54,21 +54,30 @@ public class SettingsProcess {
     private static final AtomicBoolean apkRetryScheduled = new AtomicBoolean();
 
     @RequiresApi(Build.VERSION_CODES.O)
-    private static void shortcutStuff(Application application, SettingsInstrumentation instrumentation) {
+    private static void shortcutStuff(Application application, SettingsInstrumentation instrumentation, int retries) {
         Resources resources = instrumentation.getResources();
         if (resources == null) {
-            handler.postDelayed(() -> shortcutStuff(application, instrumentation), 5000);
+            handler.postDelayed(() -> shortcutStuff(application, instrumentation, retries), 5000);
             return;
         }
 
         UserManager userManager = application.getSystemService(UserManager.class);
         if (!userManager.isUserUnlocked()) {
             LOGGER.v("Not unlocked, wait 5s");
-            handler.postDelayed(() -> shortcutStuff(application, instrumentation), 5000);
+            handler.postDelayed(() -> shortcutStuff(application, instrumentation, retries), 5000);
             return;
         }
 
         String token = BridgeServiceClient.getShortcutToken();
+        if (token == null) {
+            if (retries > 0) {
+                handler.postDelayed(() -> shortcutStuff(application, instrumentation, retries - 1), 5000);
+            } else {
+                LOGGER.w("Skipping shortcut update without a token");
+                handlerThread.quit();
+            }
+            return;
+        }
 
         boolean hasDynamic;
         try {
@@ -167,6 +176,10 @@ public class SettingsProcess {
                             WorkerHandler.get().post(() -> {
                                 try {
                                     String token = BridgeServiceClient.getShortcutToken();
+                                    if (token == null) {
+                                        LOGGER.w("Cannot pin shortcut without a token");
+                                        return;
+                                    }
                                     SuiShortcut.requestPinnedShortcut(application, suiApk.getResources(), token);
                                 } catch (Throwable e) {
                                     LOGGER.e(e, "Failed to create shortcut from broadcast receiver");
@@ -232,7 +245,7 @@ public class SettingsProcess {
                     handlerThread = new HandlerThread("Sui");
                     handlerThread.start();
                     handler = new Handler(handlerThread.getLooper());
-                    handler.post(() -> shortcutStuff(application, newInstrumentation));
+                    handler.post(() -> shortcutStuff(application, newInstrumentation, 3));
                 }
                 LOGGER.d("postBindApplication [Delayed]: shortcutStuff has been posted.");
             }

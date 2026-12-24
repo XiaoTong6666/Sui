@@ -17,6 +17,7 @@
 #define SUI_LOG_COMPONENT "Supervisor"
 #include <logging.h>
 #include <config.h>
+#include <settings_file.h>
 #include <misc.h>
 #include <private/ScopedFd.h>
 #include <selinux.h>
@@ -60,7 +61,6 @@ int sui_logcat_main(int argc, char** argv);
 
 namespace {
 
-constexpr const char* kDataDir = "/data/adb/sui";
 volatile sig_atomic_t stopping = 0;
 using Clock = std::chrono::steady_clock;
 constexpr auto kPairStartupTimeout = std::chrono::seconds(120);
@@ -87,32 +87,40 @@ struct Metadata {
     bool valid = false;
 };
 
-Metadata ReadMetadata(const std::string& path) {
-    Metadata meta;
-    const std::string content = read_small_file(path);
-    size_t first = content.find('\n');
-    size_t second = first == std::string::npos ? first : content.find('\n', first + 1);
-    if (first == std::string::npos || second == std::string::npos)
-        return meta;
-    meta.package = content.substr(0, first);
-    std::string uid_text = content.substr(first + 1, second - first - 1);
-    meta.process = content.substr(second + 1);
-    while (!meta.process.empty() && (meta.process.back() == '\n' || meta.process.back() == '\r'))
-        meta.process.pop_back();
-    if (meta.package.empty() || meta.process.empty() ||
-        meta.process.find('\n') != std::string::npos || uid_text.empty())
-        return meta;
+bool ParseMetadataEntry(const std::vector<std::string>& lines, size_t offset, Metadata& meta) {
+    if (offset + 2 >= lines.size())
+        return false;
+    const std::string& package = lines[offset];
+    const std::string& uid_text = lines[offset + 1];
+    const std::string& process = lines[offset + 2];
+    if (package.empty() || process.empty() || uid_text.empty())
+        return false;
     for (char c : uid_text)
         if (c < '0' || c > '9')
-            return meta;
+            return false;
     char* end = nullptr;
     errno = 0;
     unsigned long uid = strtoul(uid_text.c_str(), &end, 10);
     if (errno || !end || *end || uid > 999999)
-        return meta;
-    meta.uid = static_cast<uid_t>(uid);
-    meta.valid = true;
-    return meta;
+        return false;
+    meta = Metadata{package, static_cast<uid_t>(uid), process, true};
+    return true;
+}
+
+bool ReadPackagesMetadata(const char* path, Metadata& ui, Metadata& settings) {
+    const std::string content = read_small_file(path);
+    if (content.empty())
+        return false;
+    const auto lines = SplitSettingsLines(content);
+    if (lines.size() != 9 || lines[0] != "v1" || lines[1] != MANAGER_APPLICATION_INFO ||
+        lines[5] != SETTINGS_APPLICATION_INFO)
+        return false;
+    Metadata new_ui, new_settings;
+    if (!ParseMetadataEntry(lines, 2, new_ui) || !ParseMetadataEntry(lines, 6, new_settings))
+        return false;
+    ui = new_ui;
+    settings = new_settings;
+    return true;
 }
 
 bool SameMetadata(const Metadata& lhs, const Metadata& rhs) {
@@ -538,11 +546,10 @@ void RestartChangedTarget(const Metadata& previous, const Metadata& current,
     pending.push_back({current, Clock::now() + std::chrono::seconds(10)});
 }
 
-bool ApplyMetadataResult(const std::string& module, Metadata& ui, Metadata& settings, int rc,
+bool ApplyMetadataResult(Metadata& ui, Metadata& settings, int rc,
                          std::vector<PendingRestart>& pending, ServerPair& pair) {
-    Metadata new_ui = ReadMetadata(module + "/system_ui");
-    Metadata new_settings = ReadMetadata(module + "/settings");
-    if (rc != 0 || !new_ui.valid || !new_settings.valid) {
+    Metadata new_ui, new_settings;
+    if (rc != 0 || !ReadPackagesMetadata(SUI_PACKAGES_FILE, new_ui, new_settings)) {
         LOGW("Installer failed (%d); %s", rc,
              ui.valid && settings.valid ? "keeping validated metadata" : "metadata unavailable");
         return false;
@@ -568,22 +575,20 @@ struct MetadataRefresh {
     bool cancelled = false;
 };
 
-// Installer writes through per-process temporary files before renaming.
-// A cancelled refresh must not leave those partial files behind.
-void RemoveMetadataTempFiles(const std::string& module, pid_t pid) {
+// Installer writes through a per-process temporary file before renaming.
+// A cancelled refresh must not leave that partial file behind.
+void RemoveMetadataTempFiles(pid_t pid) {
     const std::string suffix = ".new." + std::to_string(pid);
-    unlink((module + "/system_ui" + suffix).c_str());
-    unlink((module + "/settings" + suffix).c_str());
+    unlink((std::string(SUI_PACKAGES_FILE) + suffix).c_str());
 }
 
-void CancelMetadataRefresh(const std::string& module, MetadataRefresh& refresh,
-                           bool during_wait = false) {
+void CancelMetadataRefresh(MetadataRefresh& refresh, bool during_wait = false) {
     if (refresh.pid <= 0)
         return;
     const pid_t pid = refresh.pid;
     if (during_wait) {
         // A wait tick must not block in waitpid(); the main loop reaps it. Remember
-        // the cancellation so the eventual reap still drops the temp files even if
+        // the cancellation so the eventual reap still drops the temp file even if
         // the module is re-enabled before the main loop handles the pause.
         if (!refresh.cancelled) {
             refresh.cancelled = true;
@@ -594,7 +599,7 @@ void CancelMetadataRefresh(const std::string& module, MetadataRefresh& refresh,
     }
     LOGI("stopping Java metadata installer (pid=%d)", pid);
     KillAndReapChild(pid);
-    RemoveMetadataTempFiles(module, pid);
+    RemoveMetadataTempFiles(pid);
     refresh = {};
 }
 
@@ -602,7 +607,7 @@ void StartMetadataRefresh(const std::string& module, MetadataRefresh& refresh) {
     refresh = {};
     const std::string dex = "-Djava.class.path=" + module + "/sui.dex";
     refresh.pid = Spawn({"/system/bin/app_process", dex, "/system/bin", "--nice-name=sui_installer",
-                         "rikka.sui.installer.Installer", module});
+                         "rikka.sui.installer.Installer", SUI_DATA_DIR});
     refresh.started = std::chrono::steady_clock::now();
     if (refresh.pid < 0) {
         PLOGE("start Java metadata installer");
@@ -612,9 +617,9 @@ void StartMetadataRefresh(const std::string& module, MetadataRefresh& refresh) {
 }
 
 // Return true only once the outstanding installer attempt has finished.
-bool PollMetadataRefresh(const std::string& module, MetadataRefresh& refresh, Metadata& ui,
-                         Metadata& settings, std::vector<PendingRestart>& pending, ServerPair& pair,
-                         bool during_wait = false) {
+bool PollMetadataRefresh(MetadataRefresh& refresh, Metadata& ui, Metadata& settings,
+                         std::vector<PendingRestart>& pending, ServerPair& pair,
+                         bool& packages_ready, bool during_wait) {
     if (refresh.pid <= 0)
         return false;
     int status = 0;
@@ -627,7 +632,7 @@ bool PollMetadataRefresh(const std::string& module, MetadataRefresh& refresh, Me
             return false;
         LOGW("Java installer timed out (pid=%d)", refresh.pid);
         KillAndReapChild(refresh.pid);
-        RemoveMetadataTempFiles(module, refresh.pid);
+        RemoveMetadataTempFiles(refresh.pid);
         refresh = {};
         return true;
     } else if (result < 0) {
@@ -639,14 +644,16 @@ bool PollMetadataRefresh(const std::string& module, MetadataRefresh& refresh, Me
     }
     const pid_t pid = refresh.pid;
     if (refresh.cancelled) {
-        // Reaped after a wait-tick cancel: drop partial files and keep validated metadata.
-        RemoveMetadataTempFiles(module, pid);
+        RemoveMetadataTempFiles(pid);
         refresh = {};
         return false;
     }
     int rc = result == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    if (rc != 0)
+        RemoveMetadataTempFiles(pid);
     refresh.pid = -1;
-    ApplyMetadataResult(module, ui, settings, rc, pending, pair);
+    if (ApplyMetadataResult(ui, settings, rc, pending, pair))
+        packages_ready = true;
     return true;
 }
 
@@ -660,12 +667,12 @@ void EnsureLogCollector(const std::string& module, pid_t& collector) {
     if (stopping)
         return;
     const std::string binary = module + "/bin/sui_logcat";
-    pid_t checker = Spawn({binary, "status", kDataDir});
+    pid_t checker = Spawn({binary, "status", SUI_DATA_DIR});
     if (checker > 0 && WaitChild(checker, 3) == 0)
         return;
     if (stopping)
         return;
-    collector = Spawn({binary, "run", kDataDir});
+    collector = Spawn({binary, "run", SUI_DATA_DIR});
     if (collector < 0)
         LOGW("failed to launch log collector");
 }
@@ -707,11 +714,6 @@ bool CheckAdbPolicy(const std::string& module) {
     return false;
 }
 
-constexpr char kAdbRootEnabled[] = "/data/adb/sui/enable_adb_root";
-constexpr char kAdbRootOffRequest[] = "/data/adb/sui/adb_root_off_request";
-constexpr char kAdbRootApplyStatus[] = "/data/adb/sui/adb_root_apply_status";
-constexpr char kApexAdbRevokePending[] = "/data/adb/sui/adbd_apex_revoke_pending";
-constexpr char kAdbRootInjection[] = "/data/adb/sui/enable_adb_root_injection";
 constexpr char kAdbdLabel[] = "u:r:adbd:s0";
 
 enum class BootMarkerState { Inactive, Current, Error };
@@ -719,37 +721,23 @@ enum class AdbRootResult { Done, Applied, Failed, Deferred, Retry, Pending };
 
 bool ModulePaused(const std::string& module);
 
-std::optional<bool> ReadAdbRootEnabled() {
-    if (access(kAdbRootEnabled, F_OK) == 0)
-        return true;
-    if (errno == ENOENT)
-        return false;
-    return std::nullopt;
-}
-
-std::string ReadAdbRootRequest(bool enabled) {
-    char value[40];
-    const char* marker = enabled ? kAdbRootEnabled : kAdbRootOffRequest;
-    ScopedFd fd(open(marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+std::optional<SuiSettingsFile> ReadAdbRootConfig() {
+    ScopedFd fd(open(SUI_SETTINGS_CONF, O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (fd.get() < 0)
-        return {};
-    const ssize_t count = read_eintr(fd.get(), value, sizeof(value));
-    if (count != 37 || value[36] != '\n')
-        return {};
-    for (size_t i = 0; i < 36; ++i) {
-        const char c = value[i];
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (c != '-')
-                return {};
-        } else if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) {
-            return {};
-        }
-    }
-    return std::string(value, 36);
+        return std::nullopt;
+    char buffer[256];
+    const ssize_t count = read_eintr(fd.get(), buffer, sizeof(buffer));
+    if (count <= 0 || count >= static_cast<ssize_t>(sizeof(buffer)))
+        return std::nullopt;
+    SuiSettingsFile settings;
+    if (!ParseSuiSettings(std::string(buffer, static_cast<size_t>(count)), settings))
+        return std::nullopt;
+    return settings;
 }
 
 bool MatchesAdbRootRequest(const std::string& request, bool enabled) {
-    return ReadAdbRootEnabled() == enabled && ReadAdbRootRequest(enabled) == request;
+    auto config = ReadAdbRootConfig();
+    return config && config->adb_root_enabled == enabled && config->adb_root_request == request;
 }
 
 void PublishAdbRootApplyStatus(const std::string& request, bool enabled, bool applied) {
@@ -760,7 +748,7 @@ void PublishAdbRootApplyStatus(const std::string& request, bool enabled, bool ap
         return;
     // The management IPC record stores the raw kernel boot UUID.
     const auto status = "v1\n" + request + "\n" + boot + "\n" + (applied ? "active\n" : "failed\n");
-    char tmp[] = "/data/adb/sui/adb_root_apply_status.XXXXXX";
+    char tmp[] = SUI_ADB_ROOT_APPLY_STATUS ".XXXXXX";
     ScopedFd fd(mkstemp(tmp));
     if (fd.get() < 0) {
         PLOGE("create ADB root apply status");
@@ -771,7 +759,7 @@ void PublishAdbRootApplyStatus(const std::string& request, bool enabled, bool ap
     } else if (MatchesAdbRootRequest(request, enabled)) {
         // The consumer also verifies the current request, covering a change
         // between this check and the rename.
-        if (rename(tmp, kAdbRootApplyStatus) == 0)
+        if (rename(tmp, SUI_ADB_ROOT_APPLY_STATUS) == 0)
             return;
         PLOGE("publish ADB root apply status");
     }
@@ -779,7 +767,8 @@ void PublishAdbRootApplyStatus(const std::string& request, bool enabled, bool ap
 }
 
 bool AdbRootOff() {
-    return !ReadAdbRootEnabled().value_or(true);
+    const auto config = ReadAdbRootConfig();
+    return config && !config->adb_root_enabled;
 }
 
 BootMarkerState ReadAdbBootMarker(const char* path, const char* expected) {
@@ -810,6 +799,15 @@ pid_t AdbdServicePid() {
     const long pid = strtol(value, &end, 10);
     return !errno && end != value && !*end && pid > 0 && pid <= INT_MAX ? static_cast<pid_t>(pid)
                                                                         : -1;
+}
+
+// Before the first start, init.svc.adbd can be unset. ctl.restart would start it.
+bool AdbdNotStartedOrStopped(pid_t previous_pid) {
+    if (previous_pid > 0)
+        return false;
+    char state[PROP_VALUE_MAX]{};
+    __system_property_get("init.svc.adbd", state);
+    return (!state[0] || strcmp(state, "stopped") == 0) && AdbdServicePid() <= 0;
 }
 
 uint64_t AdbdControlGeneration() {
@@ -955,10 +953,10 @@ AdbdControlResult ServeAdbdControl(int listener, const std::string& module, int 
         sui::adbd::control::Policy policy;
         policy.nonce = hello.nonce;
         policy.generation = AdbdControlGeneration();
-        const auto enabled = ReadAdbRootEnabled();
+        auto config = ReadAdbRootConfig();
         const bool allow =
-            enabled == true && !ModulePaused(module) && access(kAdbRootInjection, F_OK) == 0;
-        result.request = ReadAdbRootRequest(enabled.value_or(false));
+            config && config->adb_root_enabled && !ModulePaused(module) && config->adb_root_zn;
+        result.request = config ? config->adb_root_request : "";
         policy.decision =
             allow ? sui::adbd::control::Decision::Allow : sui::adbd::control::Decision::Deny;
         snprintf(policy.request, sizeof(policy.request), "%s", result.request.c_str());
@@ -999,18 +997,18 @@ AdbdControlResult ServeAdbdControl(int listener, const std::string& module, int 
 }
 
 bool RecordApexRevocation(const char* boot) {
-    char tmp[] = "/data/adb/sui/adbd_apex_revoke_pending.XXXXXX";
+    char tmp[] = SUI_APEX_REVOKE_PENDING ".XXXXXX";
     ScopedFd fd(mkstemp(tmp));
     if (fd.get() < 0)
         return false;
-    if (write_full(fd.get(), boot, strlen(boot)) == 0 && rename(tmp, kApexAdbRevokePending) == 0)
+    if (write_full(fd.get(), boot, strlen(boot)) == 0 && rename(tmp, SUI_APEX_REVOKE_PENDING) == 0)
         return true;
     unlink(tmp);
     return false;
 }
 
 AdbRootResult CompleteApexRevocation(const char* state) {
-    if (unlink(kApexAdbRevokePending) != 0 && errno != ENOENT)
+    if (unlink(SUI_APEX_REVOKE_PENDING) != 0 && errno != ENOENT)
         return AdbRootResult::Retry;
     LOGI("ADB root bind mount revoked; %s", state);
     return AdbRootResult::Applied;
@@ -1020,8 +1018,7 @@ AdbRootResult RevokePreparedApexAdbRoot(int listener, const std::string& module,
                                         std::optional<AdbdControlSession>& session) {
     if (stopping || !AdbRootOff())
         return AdbRootResult::Deferred;
-    ScopedFd lock(
-        open("/data/adb/sui/adbd_setup.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    ScopedFd lock(open(SUI_ADBD_SETUP_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (lock.get() < 0 || flock(lock.get(), LOCK_EX | LOCK_NB) != 0)
         return AdbRootResult::Retry;
     const auto mounts = inspect_adbd_apex_mounts();
@@ -1033,7 +1030,7 @@ AdbRootResult RevokePreparedApexAdbRoot(int listener, const std::string& module,
     char boot[64]{};
     if (!sui::adbd::CurrentBootMarker(boot, sizeof(boot)))
         return AdbRootResult::Retry;
-    const auto pending = ReadAdbBootMarker(kApexAdbRevokePending, boot);
+    const auto pending = ReadAdbBootMarker(SUI_APEX_REVOKE_PENDING, boot);
     if (pending == BootMarkerState::Error)
         return AdbRootResult::Retry;
     if (mounts == AdbdApexMounts::Absent && pending == BootMarkerState::Inactive)
@@ -1057,12 +1054,8 @@ AdbRootResult RevokePreparedApexAdbRoot(int listener, const std::string& module,
     const pid_t pid = AdbdServicePid();
     if (adbd_apex_running_stock(pid))
         return CompleteApexRevocation("stock adbd is running");
-    char service_state[PROP_VALUE_MAX]{};
-    // ctl.restart would start a disabled service. If adbd is already stopped,
-    // the stock mounts are enough for its next start.
-    if (__system_property_get("init.svc.adbd", service_state) > 0 &&
-        strcmp(service_state, "stopped") == 0 && AdbdServicePid() <= 0 && pid <= 0)
-        return CompleteApexRevocation("adbd is stopped");
+    if (AdbdNotStartedOrStopped(pid))
+        return CompleteApexRevocation("adbd is not running");
     if (RequestAdbdProperty("ctl.restart", "adbd") != 0) {
         LOGW("ADB root: could not request adbd restart after APEX detach");
         return AdbRootResult::Retry;
@@ -1152,13 +1145,9 @@ AdbRootResult StartZnAdbRoot(int listener, const std::string& module, const std:
         LOGW("ADB root ZN setup blocked: stock adbd mounts not confirmed");
         return AdbRootResult::Failed;
     }
-    if (!enabled && previous_pid <= 0) {
-        char service_state[PROP_VALUE_MAX]{};
-        if (__system_property_get("init.svc.adbd", service_state) > 0 &&
-            strcmp(service_state, "stopped") == 0 && AdbdServicePid() <= 0) {
-            LOGI("ADB root ZN hooks already absent because adbd is stopped");
-            return AdbRootResult::Applied;
-        }
+    if (!enabled && AdbdNotStartedOrStopped(previous_pid)) {
+        LOGI("ADB root ZN hooks already absent because adbd is not running");
+        return AdbRootResult::Applied;
     }
 
     // Exactly one restart for this request. A failed/ambiguous request or a
@@ -1240,8 +1229,8 @@ AdbRootResult PrepareAdbRoot(int listener, const std::string& module, const std:
                              std::optional<PendingAdbRoot>& pending) {
     if (!MayPrepareAdbRoot(module, request))
         return AdbRootResult::Deferred;
-    const bool inject =
-        access((std::string(kDataDir) + "/enable_adb_root_injection").c_str(), F_OK) == 0;
+    auto config = ReadAdbRootConfig();
+    const bool inject = config && config->adb_root_zn;
     if (!CheckAdbPolicy(module))
         LOGW("continuing optional adb root setup with unverified SELinux rules");
     if (!MayPrepareAdbRoot(module, request))
@@ -1252,8 +1241,7 @@ AdbRootResult PrepareAdbRoot(int listener, const std::string& module, const std:
         return AdbRootResult::Retry;
     }
     if (inject) {
-        ScopedFd lock(
-            open("/data/adb/sui/adbd_setup.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+        ScopedFd lock(open(SUI_ADBD_SETUP_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
         if (lock.get() < 0 || flock(lock.get(), LOCK_EX | LOCK_NB) != 0)
             return AdbRootResult::Retry;
         // Switching from Bind Mount: detach its APEX overlay before the single
@@ -1311,14 +1299,15 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
                       std::optional<PendingAdbRoot>& pending, const AdbdControlResult& control,
                       std::optional<AdbdControlSession>& session) {
     constexpr unsigned kMaxAttempts = 5;
-    const auto enabled = ReadAdbRootEnabled();
-    if (!enabled)
+    const auto config = ReadAdbRootConfig();
+    if (!config)
         return;
 
-    const auto request = ReadAdbRootRequest(*enabled);
+    const bool enabled = config->adb_root_enabled;
+    const auto request = config->adb_root_request;
     if (last_enabled != enabled || last_request != request ||
-        (resumed && *enabled && attempts == kMaxAttempts)) {
-        LOGI("ADB root requested state: %s", *enabled ? "on" : "off");
+        (resumed && enabled && attempts == kMaxAttempts)) {
+        LOGI("ADB root requested state: %s", enabled ? "on" : "off");
         last_enabled = enabled;
         last_request = request;
         next_action = Clock::now();
@@ -1329,20 +1318,20 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
     AdbRootResult result;
     if (pending) {
         result = pending->kind == AdbdConfirmation::Zn
-                     ? PollZnAdbRoot(*pending, control, module, request, *enabled)
+                     ? PollZnAdbRoot(*pending, control, module, request, enabled)
                      : PollBindMountAdbRoot(*pending, module, request);
         if (result == AdbRootResult::Pending)
             return;
         pending.reset();
-        if (result == AdbRootResult::Deferred && paused && *enabled)
+        if (result == AdbRootResult::Deferred && paused && enabled)
             next_action = Clock::now();
     } else {
         // An On request stays queued while paused. Still reconcile an explicit Off.
-        if (!next_action || (*enabled && paused) || Clock::now() < *next_action)
+        if (!next_action || (enabled && paused) || Clock::now() < *next_action)
             return;
-        result = *enabled ? PrepareAdbRoot(listener, module, request, pending)
-                          : RevokePreparedApexAdbRoot(listener, module, session);
-        if (!*enabled && result == AdbRootResult::Done)
+        result = enabled ? PrepareAdbRoot(listener, module, request, pending)
+                         : RevokePreparedApexAdbRoot(listener, module, session);
+        if (!enabled && result == AdbRootResult::Done)
             result = StartZnAdbRoot(listener, module, request, false, pending);
         if (result == AdbRootResult::Pending) {
             next_action.reset();
@@ -1351,7 +1340,7 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
     }
     // Legacy /system overlay revocation is not supported. Keep the old
     // action for untracked callers without claiming it took effect.
-    if (!*enabled && !request.empty() && result == AdbRootResult::Applied &&
+    if (!enabled && !request.empty() && result == AdbRootResult::Applied &&
         LegacyAdbdOverlayPresent()) {
         LOGW("ADB root off not confirmed: legacy adbd overlay present or unreadable");
         result = AdbRootResult::Failed;
@@ -1360,7 +1349,12 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
         return;
     if (result != AdbRootResult::Retry) {
         if (result == AdbRootResult::Applied || result == AdbRootResult::Failed)
-            PublishAdbRootApplyStatus(request, *enabled, result == AdbRootResult::Applied);
+            PublishAdbRootApplyStatus(request, enabled, result == AdbRootResult::Applied);
+        if (!enabled && result == AdbRootResult::Applied && MatchesAdbRootRequest(request, false)) {
+            if (unlink(SUI_SECLABEL_FILE) == 0)
+                LOGI("ADB root off: removed %s", SUI_SECLABEL_FILE);
+            unlink(SUI_SECLABEL_FILE ".tmp");
+        }
         next_action.reset();
         return;
     }
@@ -1370,15 +1364,22 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
         next_action = Clock::now() + delay;
     } else {
         next_action.reset();
-        PublishAdbRootApplyStatus(request, *enabled, false);
+        PublishAdbRootApplyStatus(request, enabled, false);
         LOGW("ADB root %s remains unresolved after %u attempts",
-             *enabled ? "preparation" : "revocation", attempts);
+             enabled ? "preparation" : "revocation", attempts);
     }
 }
 
 int OpenSupervisorLock() {
-    return open((std::string(kDataDir) + "/supervisor.lock").c_str(),
-                O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    return open(SUI_DATA_DIR "/supervisor.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+}
+
+void RemoveLegacyRootFiles() {
+    for (const char* name : {"logcat.pid", "shell_dir_name"}) {
+        const std::string path = std::string(SUI_DATA_DIR) + "/" + name;
+        if (unlink(path.c_str()) == 0)
+            LOGI("removed legacy file %s", path.c_str());
+    }
 }
 
 bool ModulePaused(const std::string& module) {
@@ -1393,7 +1394,7 @@ Process CurrentInjectedSystemServer() {
     // The root companion records a successful preServerSpecialize DEX handoff,
     // not Binder hook readiness. Matching PID alone is insufficient: soft
     // reboots reuse /data/adb but replace the system_server process.
-    const std::string marker = read_small_file(SYSTEM_SERVER_ZYGISK_MARKER);
+    const std::string marker = read_small_file(SUI_SYSTEM_SERVER_ZYGISK_MARKER);
     const size_t first = marker.find('\n');
     const size_t second = first == std::string::npos ? first : marker.find('\n', first + 1);
     const size_t third = second == std::string::npos ? second : marker.find('\n', second + 1);
@@ -1583,7 +1584,7 @@ int RunSupervisor(const std::string& module) {
     signal(SIGCHLD, SIG_DFL);
     LOGI("supervisor entry pid=%d ppid=%d missing=%s", getpid(), getppid(),
          MissingRuntimeEnv().c_str());
-    if (!EnsureDirectory(kDataDir, 0700, 0, 0))
+    if (!EnsureDirectory(SUI_DATA_DIR, 0700, 0, 0))
         return 1;
     ScopedFd lock(OpenSupervisorLock());
     if (lock.get() < 0)
@@ -1592,6 +1593,7 @@ int RunSupervisor(const std::string& module) {
     if (lock_result != 0)
         return lock_result == 2 ? 0 : 1;
     LOGI("supervisor lock-acquired pid=%d", getpid());
+    RemoveLegacyRootFiles();
     if (stopping) {
         // A previous supervisor may have died while leaving a server pair behind.
         return StopNamedPair() ? 0 : 1;
@@ -1604,14 +1606,15 @@ int RunSupervisor(const std::string& module) {
         PLOGE("create adbd ZN control socket");
     pid_t collector = -1;
     EnsureLogCollector(module, collector);
-    Metadata ui = ReadMetadata(module + "/system_ui");
-    Metadata settings = ReadMetadata(module + "/settings");
+    Metadata ui, settings;
+    bool packages_ready = ReadPackagesMetadata(SUI_PACKAGES_FILE, ui, settings);
     MetadataRefresh refresh;
     ServerPair pair;
     std::vector<PendingRestart> pending_restarts;
     auto next_refresh = Clock::now();
     auto next_start = Clock::now();
     auto next_pair_check = Clock::now();
+    auto next_packages_check = Clock::now();
     auto next_log = Clock::now() + std::chrono::seconds(30);
     auto next_injection_log = Clock::now();
     unsigned backoff = 1;
@@ -1667,7 +1670,7 @@ int RunSupervisor(const std::string& module) {
         }
         if (active_system_server.pid < 0) {
             // Finish draining the previous group before adopting a new handoff.
-            CancelMetadataRefresh(module, refresh, during_wait);
+            CancelMetadataRefresh(refresh, during_wait);
             StopOwnedPair(pair);
             if (current.pid < 0 && Clock::now() >= next_injection_log) {
                 LOGW("waiting for Zygisk injection in current system_server; not starting servers");
@@ -1686,9 +1689,24 @@ int RunSupervisor(const std::string& module) {
             next_start = Clock::now();
             backoff = 1;
         }
-        if (PollMetadataRefresh(module, refresh, ui, settings, pending_restarts, pair, during_wait))
-            next_refresh =
-                Clock::now() + std::chrono::seconds(ui.valid && settings.valid ? 300 : 30);
+        if (PollMetadataRefresh(refresh, ui, settings, pending_restarts, pair, packages_ready,
+                                during_wait))
+            next_refresh = Clock::now() + std::chrono::seconds(packages_ready ? 300 : 30);
+        // Keep the last identities for comparison, but never launch from a known bad file.
+        if (!during_wait && packages_ready &&
+            (Clock::now() >= next_packages_check || (pair.pid < 0 && Clock::now() >= next_start))) {
+            next_packages_check = Clock::now() + std::chrono::seconds(5);
+            Metadata disk_ui, disk_settings;
+            if (!ReadPackagesMetadata(SUI_PACKAGES_FILE, disk_ui, disk_settings) ||
+                !SameMetadata(ui, disk_ui) || !SameMetadata(settings, disk_settings)) {
+                LOGW(
+                    "package metadata invalid or changed; stopping servers and scheduling refresh");
+                packages_ready = false;
+                pending_restarts.clear();
+                StopOwnedPair(pair);
+                next_refresh = Clock::now();
+            }
+        }
         if (stopping) {
             in_supervise = false;
             return;
@@ -1721,7 +1739,7 @@ int RunSupervisor(const std::string& module) {
         }
         // Pair launches and the log collector can block on cleanup; defer them to the
         // main loop so a wait tick never extends the wait timeout.
-        if (!during_wait && !stopping && pair.pid < 0 && ui.valid && settings.valid &&
+        if (!during_wait && !stopping && pair.pid < 0 && packages_ready &&
             Clock::now() >= next_start) {
             // Retire any named pair left by an older supervisor before owning a new launch.
             if (StopNamedPair() && !stopping) {
@@ -1756,7 +1774,7 @@ int RunSupervisor(const std::string& module) {
         }
         if (paused) {
             // Draining a stopped pair advances one step per call.
-            CancelMetadataRefresh(module, refresh, true);
+            CancelMetadataRefresh(refresh, true);
             StopOwnedPair(pair);
         } else {
             supervise_servers(true);
@@ -1769,7 +1787,7 @@ int RunSupervisor(const std::string& module) {
         if (stopping) {
             // Keep the supervisor lock while the owned group drains. --stop may
             // time out, but no replacement supervisor can start meanwhile.
-            CancelMetadataRefresh(module, refresh);
+            CancelMetadataRefresh(refresh);
             StopOwnedPair(pair);
             if (pair.pid > 0)
                 sleep(1);
@@ -1785,7 +1803,7 @@ int RunSupervisor(const std::string& module) {
         if (paused) {
             // Keep the lock and finish draining our children. Removing both
             // markers restarts the pair without another service.sh event.
-            CancelMetadataRefresh(module, refresh);
+            CancelMetadataRefresh(refresh);
             StopOwnedPair(pair);
         } else {
             supervise_servers(false);
@@ -1794,7 +1812,7 @@ int RunSupervisor(const std::string& module) {
             sleep(1);
     }
     g_supervisor_wait_tick = nullptr;
-    CancelMetadataRefresh(module, refresh);
+    CancelMetadataRefresh(refresh);
     KillAndReapChild(collector);
     return 0;
 }
@@ -1814,7 +1832,7 @@ bool WaitForLock(int fd, const std::function<void()>& on_wait = {}) {
 }
 
 int StopSupervisor(const std::string& module) {
-    if (!EnsureDirectory(kDataDir, 0700, 0, 0))
+    if (!EnsureDirectory(SUI_DATA_DIR, 0700, 0, 0))
         return 1;
     ScopedFd lock(OpenSupervisorLock());
     if (lock.get() < 0)
@@ -1835,12 +1853,11 @@ int StopSupervisor(const std::string& module) {
     }
     char logcat[] = "sui_logcat";
     char stop[] = "stop";
-    char directory[] = "/data/adb/sui";
+    char directory[] = SUI_DATA_DIR;
     char* log_args[] = {logcat, stop, directory, nullptr};
     int rc = sui_logcat_main(3, log_args);
     // Keep the supervisor lock until the log reader has released its own lock.
-    ScopedFd log_lock(open((std::string(kDataDir) + "/logcat.lock").c_str(),
-                           O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    ScopedFd log_lock(open(SUI_LOGCAT_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (!WaitForLock(log_lock.get()))
         rc = 1;
     return rc;

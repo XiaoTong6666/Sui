@@ -43,8 +43,7 @@ import rikka.hidden.compat.PackageManagerApis;
 
 public final class SystemPackages {
 
-    public static final String SYSTEM_UI_METADATA_FILE = "system_ui";
-    public static final String SETTINGS_METADATA_FILE = "settings";
+    public static final String PACKAGES_FILE = "packages";
 
     private static final String LEGACY_SYSTEM_UI_PACKAGE = "com.android.systemui";
     private static final String LEGACY_SYSTEM_UI_SERVICE = "com.android.systemui.SystemUIService";
@@ -61,6 +60,16 @@ public final class SystemPackages {
             this.packageName = packageName;
             this.uid = uid;
             this.processName = processName;
+        }
+    }
+
+    public static final class PackageSet {
+        public final SystemPackage systemUi;
+        public final SystemPackage settings;
+
+        private PackageSet(SystemPackage systemUi, SystemPackage settings) {
+            this.systemUi = systemUi;
+            this.settings = settings;
         }
     }
 
@@ -92,35 +101,60 @@ public final class SystemPackages {
         return (Context) createSystemContext.invoke(null, activityThread);
     }
 
-    public static @Nullable SystemPackage readPackageMetadata(String directory, String fileName) {
-        if (directory == null || directory.isEmpty() || fileName == null || fileName.isEmpty()) {
+    private static @Nullable SystemPackage parsePackage(String packageName, String uidString, String processName) {
+        if (packageName == null || uidString == null || processName == null) {
             return null;
         }
-
-        File file = new File(directory, fileName);
-        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
-            String packageName = reader.readLine();
-            String uidString = reader.readLine();
-            String processName = reader.readLine();
-            if (packageName == null || uidString == null || processName == null) {
-                return null;
-            }
-
-            packageName = packageName.trim();
-            uidString = uidString.trim();
-            processName = processName.trim();
-            if (packageName.isEmpty() || uidString.isEmpty() || processName.isEmpty()) {
-                return null;
-            }
-
+        packageName = packageName.trim();
+        uidString = uidString.trim();
+        processName = processName.trim();
+        if (packageName.isEmpty() || uidString.isEmpty() || processName.isEmpty()) {
+            return null;
+        }
+        try {
             int uid = Integer.parseInt(uidString);
-            if (uid < 0) {
-                return null;
-            }
-            return new SystemPackage(packageName, uid, processName);
-        } catch (IOException | NumberFormatException ignored) {
+            return uid < 0 ? null : new SystemPackage(packageName, uid, processName);
+        } catch (NumberFormatException ignored) {
             return null;
         }
+    }
+
+    public static @Nullable PackageSet readPackages(String directory) {
+        if (directory == null || directory.isEmpty()) {
+            return null;
+        }
+        return readPackages(new File(directory, PACKAGES_FILE));
+    }
+
+    public static @Nullable PackageSet readPackages(File file) {
+        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+            if (!"v1".equals(reader.readLine()) || !"system_ui".equals(reader.readLine())) {
+                return null;
+            }
+            SystemPackage systemUi = parsePackage(reader.readLine(), reader.readLine(), reader.readLine());
+            if (systemUi == null || !"settings".equals(reader.readLine())) {
+                return null;
+            }
+            SystemPackage settings = parsePackage(reader.readLine(), reader.readLine(), reader.readLine());
+            if (settings == null || reader.readLine() != null) {
+                return null;
+            }
+            return new PackageSet(systemUi, settings);
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    public static String formatPackages(SystemPackage systemUi, SystemPackage settings) {
+        return String.format(
+                java.util.Locale.ENGLISH,
+                "v1\nsystem_ui\n%s\n%d\n%s\nsettings\n%s\n%d\n%s\n",
+                systemUi.packageName,
+                systemUi.uid,
+                systemUi.processName,
+                settings.packageName,
+                settings.uid,
+                settings.processName);
     }
 
     private static boolean isSystemApplication(ApplicationInfo applicationInfo) {

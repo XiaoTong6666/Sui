@@ -21,6 +21,7 @@
 #include <android/api-level.h>
 #define SUI_LOG_COMPONENT "PolicyCheck"
 #include <logging.h>
+#include <config.h>
 #include <cstring>
 #include <initializer_list>
 #include <unistd.h>
@@ -154,9 +155,9 @@ bool check() {
         goto cleanup;
     }
 
-    if (access("/data/adb/sui", F_OK) == 0) {
-        if (getfilecon_raw("/data/adb/sui", &sui_dir_con) < 0) {
-            PLOGE("getfilecon_raw /data/adb/sui");
+    if (access(SUI_DATA_DIR, F_OK) == 0) {
+        if (getfilecon_raw(SUI_DATA_DIR, &sui_dir_con) < 0) {
+            PLOGE("getfilecon_raw %s", SUI_DATA_DIR);
             goto cleanup;
         }
 
@@ -171,9 +172,9 @@ bool check() {
         }
     }
 
-    if (access("/data/adb/sui/seclabel", F_OK) == 0) {
-        if (getfilecon_raw("/data/adb/sui/seclabel", &seclabel_con) < 0) {
-            PLOGE("getfilecon_raw /data/adb/sui/seclabel");
+    if (access(SUI_SECLABEL_FILE, F_OK) == 0) {
+        if (getfilecon_raw(SUI_SECLABEL_FILE, &seclabel_con) < 0) {
+            PLOGE("getfilecon_raw %s", SUI_SECLABEL_FILE);
             goto cleanup;
         }
 

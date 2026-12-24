@@ -43,6 +43,7 @@
 #include <android.h>
 #include <adbd_boot_marker.h>
 #include <cstdarg>
+#include <config.h>
 
 using namespace std::literals::string_view_literals;
 
@@ -619,7 +620,7 @@ static int setup_adb_root(const char* root_path, bool* already_prepared) {
         return ERR_SELINUX;
     }
 
-    constexpr const char* sui_dir = "/data/adb/sui";
+    constexpr const char* sui_dir = SUI_DATA_DIR;
     if (mkdir(sui_dir, data_adb_attr.mode) == -1 && errno != EEXIST) {
         PLOGE("mkdir %s", sui_dir);
         freecon(curr_con);
@@ -631,8 +632,7 @@ static int setup_adb_root(const char* root_path, bool* already_prepared) {
     }
 
     // Serialize direct applet calls with supervisor-driven preparation.
-    ScopedFd setup_lock(
-        open("/data/adb/sui/adbd_setup.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
+    ScopedFd setup_lock(open(SUI_ADBD_SETUP_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600));
     if (setup_lock.get() < 0 || flock(setup_lock.get(), LOCK_EX | LOCK_NB) != 0) {
         LOGW("adbd setup is unavailable or already in progress");
         freecon(curr_con);
@@ -649,37 +649,37 @@ static int setup_adb_root(const char* root_path, bool* already_prepared) {
         return ERR_OTHER;
     }
 
-    if (FILE* fp = fopen("/data/adb/sui/seclabel.tmp", "we")) {
+    if (FILE* fp = fopen(SUI_SECLABEL_FILE ".tmp", "we")) {
         int fd = fileno(fp);
         bool ok = true;
         if (fputs(curr_con, fp) == EOF) {
-            PLOGE("fputs /data/adb/sui/seclabel.tmp");
+            PLOGE("fputs %s", SUI_SECLABEL_FILE ".tmp");
             ok = false;
         }
         if (ok && fchmod(fd, 0600) != 0) {
-            PLOGE("fchmod /data/adb/sui/seclabel.tmp");
+            PLOGE("fchmod %s", SUI_SECLABEL_FILE ".tmp");
             ok = false;
         }
         if (fclose(fp) != 0) {
-            PLOGE("fclose /data/adb/sui/seclabel.tmp");
+            PLOGE("fclose %s", SUI_SECLABEL_FILE ".tmp");
             ok = false;
         }
-        if (ok && setattrs("/data/adb/sui/seclabel.tmp", &seclabel_attr) != 0) {
+        if (ok && setattrs(SUI_SECLABEL_FILE ".tmp", &seclabel_attr) != 0) {
             ok = false;
         }
         if (!ok) {
-            unlink("/data/adb/sui/seclabel.tmp");
+            unlink(SUI_SECLABEL_FILE ".tmp");
             freecon(curr_con);
             return ERR_OTHER;
         }
-        if (rename("/data/adb/sui/seclabel.tmp", "/data/adb/sui/seclabel") != 0) {
-            PLOGE("rename /data/adb/sui/seclabel.tmp");
-            unlink("/data/adb/sui/seclabel.tmp");
+        if (rename(SUI_SECLABEL_FILE ".tmp", SUI_SECLABEL_FILE) != 0) {
+            PLOGE("rename %s", SUI_SECLABEL_FILE ".tmp");
+            unlink(SUI_SECLABEL_FILE ".tmp");
             freecon(curr_con);
             return ERR_OTHER;
         }
     } else {
-        PLOGE("fopen /data/adb/sui/seclabel");
+        PLOGE("fopen %s", SUI_SECLABEL_FILE);
         freecon(curr_con);
         return ERR_OTHER;
     }

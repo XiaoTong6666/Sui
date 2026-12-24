@@ -19,9 +19,19 @@
 
 #pragma once
 
+#define SUI_DATA_DIR "/data/adb/sui"
+#define SUI_PACKAGES_FILE SUI_DATA_DIR "/packages"
+#define SUI_SETTINGS_CONF SUI_DATA_DIR "/settings.conf"
+#define SUI_ADB_ROOT_APPLY_STATUS SUI_DATA_DIR "/adb_root_apply_status"
+#define SUI_SYSTEM_SERVER_ZYGISK_MARKER SUI_DATA_DIR "/system_server_zygisk"
+#define SUI_INSTALL_BOOT_ID SUI_DATA_DIR "/install_boot_id"
+#define SUI_SECLABEL_FILE SUI_DATA_DIR "/seclabel"
+#define SUI_ADBD_SETUP_LOCK SUI_DATA_DIR "/adbd_setup.lock"
+#define SUI_LOGCAT_LOCK SUI_DATA_DIR "/logcat.lock"
+#define SUI_APEX_REVOKE_PENDING SUI_DATA_DIR "/adbd_apex_revoke_pending"
+
 #define MANAGER_APPLICATION_INFO "system_ui"
 #define SETTINGS_APPLICATION_INFO "settings"
-#define SYSTEM_SERVER_ZYGISK_MARKER "/data/adb/sui/system_server_zygisk"
 
 #define DEX_NAME "sui.dex"
 #define SYSTEM_PROCESS_CLASSNAME "rikka/sui/systemserver/SystemProcess"

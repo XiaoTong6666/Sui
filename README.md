@@ -83,7 +83,7 @@ When a permission state changes, Sui synchronizes the system_server and shell ro
 
 Sui provides an interactive shell.
 
-Since Sui does not add files to `PATH`, the required files need to be copied manually. See `/data/adb/sui/post-install.example.sh` to learn how to do this automatically.
+Since Sui does not add files to `PATH`, the required files need to be copied manually. See `/data/adb/modules/zygisk-sui/post-install.example.sh` to learn how to do this automatically.
 
 After the files are correctly copied, use `rish` as `sh` to start an interactive shell.
 

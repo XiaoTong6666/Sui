@@ -29,18 +29,19 @@
 #include <misc.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <selinux.h>
 #include <string>
+#include <vector>
 #include <dirent.h>
 #include <ksu.h>
+#include <config.h>
+#include <settings_file.h>
 
-static constexpr const char* SUI_DATA_DIR = "/data/adb/sui";
-static constexpr const char* KSU_NO_ESCAPE_MARKER = "/data/adb/sui/ksu_no_escape";
-static constexpr const char* LEGACY_SHELL_DIR = "/data/local/tmp/sui_shell";
+static constexpr const char* KSU_NO_ESCAPE_MARKER = SUI_DATA_DIR "/ksu_no_escape";
 static constexpr const char* SHELL_BASE_DIR = "/data/local/tmp";
 static constexpr const char* SHELL_DIR_PREFIX = "sui_shell_";
-static constexpr const char* SHELL_DIR_MARKER = "/data/adb/sui/shell_dir_name";
 static constexpr const char* SHELL_DATA_FILE_CONTEXT = "u:object_r:shell_data_file:s0";
 
 static bool set_shell_runtime_context(const char* path) {
@@ -135,64 +136,40 @@ static int set_shell_supplementary_groups() {
     return setgroups(count, groups);
 }
 
-static std::string trim_copy(const std::string& input) {
-    size_t begin = 0;
-    size_t end = input.size();
-    while (begin < end && (input[begin] == ' ' || input[begin] == '\n' || input[begin] == '\r' ||
-                           input[begin] == '\t')) {
-        ++begin;
-    }
-    while (end > begin && (input[end - 1] == ' ' || input[end - 1] == '\n' ||
-                           input[end - 1] == '\r' || input[end - 1] == '\t')) {
-        --end;
-    }
-    return input.substr(begin, end - begin);
-}
-
-static bool is_valid_shell_dir_name(const std::string& name) {
-    if (name == "sui_shell") {
-        return true;
-    }
-    if (name.rfind(SHELL_DIR_PREFIX, 0) != 0) {
-        return false;
-    }
-    for (char c : name) {
-        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_' || c == '-';
-        if (!ok)
-            return false;
-    }
-    return true;
-}
-
-static bool read_file_line(const char* path, std::string& out) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-    char buf[256]{0};
-    ssize_t r = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (r <= 0)
-        return false;
-    out = trim_copy(std::string(buf, static_cast<size_t>(r)));
-    return !out.empty();
-}
-
-static int write_text_atomic(const char* path, const std::string& content) {
-    std::string tmp_path = std::string(path) + ".tmp";
-    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return -1;
-    if (write_full(fd, content.data(), content.size()) != 0 || fsync(fd) != 0) {
+static bool ksu_no_escape_requested() {
+    int fd = open(SUI_SETTINGS_CONF, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+        char buf[256];
+        ssize_t n = read(fd, buf, sizeof(buf));
         close(fd);
-        unlink(tmp_path.c_str());
-        return -1;
+        SuiSettingsFile settings;
+        return n > 0 && n < static_cast<ssize_t>(sizeof(buf)) &&
+               ParseSuiSettings(std::string(buf, static_cast<size_t>(n)), settings) &&
+               settings.ksu_no_escape;
     }
-    close(fd);
-    if (rename(tmp_path.c_str(), path) != 0) {
-        unlink(tmp_path.c_str());
-        return -1;
+    return access(KSU_NO_ESCAPE_MARKER, F_OK) == 0;
+}
+
+static KsuNoEscapeResult probe_ksu_no_escape() {
+    pid_t pid = fork();
+    if (pid < 0)
+        return KsuNoEscapeResult::Failed;
+    if (pid == 0) {
+        KsuNoEscapeResult result = ksu_disable_escape_to_root();
+        _exit(result == KsuNoEscapeResult::Enabled       ? 0
+              : result == KsuNoEscapeResult::Unsupported ? 2
+                                                         : 1);
     }
-    return 0;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) == 0)
+            return KsuNoEscapeResult::Enabled;
+        if (WEXITSTATUS(status) == 2)
+            return KsuNoEscapeResult::Unsupported;
+    }
+    return KsuNoEscapeResult::Failed;
 }
 
 static std::string generate_shell_dir_name() {
@@ -227,98 +204,61 @@ static std::string generate_unique_shell_dir_name() {
     return std::string(fallback);
 }
 
-static void cleanup_legacy_shell_dir_best_effort() {
-    DIR* dir = opendir(LEGACY_SHELL_DIR);
+static void cleanup_shell_dir(const std::string& path) {
+    DIR* dir = opendir(path.c_str());
+    if (dir != nullptr) {
+        struct dirent* entry = nullptr;
+        while ((entry = readdir(dir)) != nullptr) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            std::string file = path + "/" + entry->d_name;
+            if (entry->d_type == DT_DIR) {
+                LOGW("skip nested directory during shell dir cleanup: %s", file.c_str());
+                continue;
+            }
+            if (unlink(file.c_str()) != 0) {
+                LOGW("remove shell dir file failed: %s (%d: %s)", file.c_str(), errno,
+                     strerror(errno));
+            }
+        }
+        closedir(dir);
+    }
+    if (rmdir(path.c_str()) != 0) {
+        LOGW("remove shell dir failed: %s (%d: %s)", path.c_str(), errno, strerror(errno));
+    } else {
+        LOGI("removed stale shell dir: %s", path.c_str());
+    }
+}
+
+static void cleanup_stale_shell_dirs() {
+    DIR* dir = opendir(SHELL_BASE_DIR);
     if (dir == nullptr) {
         return;
     }
-
+    std::vector<std::string> stale;
     struct dirent* entry = nullptr;
     while ((entry = readdir(dir)) != nullptr) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+        const char* name = entry->d_name;
+        if (strncmp(name, "sui_shell", 9) != 0 || (name[9] != '\0' && name[9] != '_')) {
             continue;
         }
-        std::string path = std::string(LEGACY_SHELL_DIR) + "/" + entry->d_name;
-        if (entry->d_type == DT_DIR) {
-            LOGW("skip nested legacy directory during cleanup: %s", path.c_str());
+        std::string path = std::string(SHELL_BASE_DIR) + "/" + name;
+        struct stat st{};
+        if (lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 2000) {
             continue;
         }
-        if (unlink(path.c_str()) != 0) {
-            LOGW("remove legacy file failed: %s (%d: %s)", path.c_str(), errno, strerror(errno));
-        }
+        stale.push_back(std::move(path));
     }
     closedir(dir);
-
-    if (rmdir(LEGACY_SHELL_DIR) != 0) {
-        LOGW("remove legacy shell dir failed: %s (%d: %s)", LEGACY_SHELL_DIR, errno,
-             strerror(errno));
-    } else {
-        LOGI("legacy shell dir removed: %s", LEGACY_SHELL_DIR);
+    for (const auto& path : stale) {
+        cleanup_shell_dir(path);
     }
-}
-
-static std::string migrate_legacy_shell_dir() {
-    std::string new_name = generate_unique_shell_dir_name();
-    std::string new_path = std::string(SHELL_BASE_DIR) + "/" + new_name;
-    if (ensure_dir(new_path.c_str(), 0755) != 0) {
-        LOGW("create migrated shell dir failed with %d: %s", errno, strerror(errno));
-        return LEGACY_SHELL_DIR;
-    }
-
-    std::string old_uids = std::string(LEGACY_SHELL_DIR) + "/sui_uids.txt";
-    std::string new_uids = new_path + "/sui_uids.txt";
-    if (access(old_uids.c_str(), F_OK) == 0) {
-        if (copyfile(old_uids.c_str(), new_uids.c_str()) == 0) {
-            chmod(new_uids.c_str(), 0644);
-            chown(new_uids.c_str(), 2000, 2000);
-        } else {
-            LOGW("copy legacy sui_uids.txt failed with %d: %s", errno, strerror(errno));
-        }
-    }
-
-    if (write_text_atomic(SHELL_DIR_MARKER, new_name + "\n") != 0) {
-        LOGW("write migrated shell dir marker failed with %d: %s", errno, strerror(errno));
-        return LEGACY_SHELL_DIR;
-    }
-
-    cleanup_legacy_shell_dir_best_effort();
-    LOGI("migrated legacy shell dir to %s", new_path.c_str());
-    return new_path;
 }
 
 static std::string resolve_shell_dir_path() {
-    std::string marker;
-    if (read_file_line(SHELL_DIR_MARKER, marker)) {
-        std::string marker_trimmed = trim_copy(marker);
-        size_t base_len = strlen(SHELL_BASE_DIR);
-        if (marker_trimmed.rfind(SHELL_BASE_DIR, 0) == 0 && marker_trimmed.size() > base_len + 1 &&
-            marker_trimmed[base_len] == '/') {
-            std::string name = marker_trimmed.substr(base_len + 1);
-            if (is_valid_shell_dir_name(name)) {
-                if (name == "sui_shell") {
-                    return migrate_legacy_shell_dir();
-                }
-                return marker_trimmed;
-            }
-        } else if (is_valid_shell_dir_name(marker_trimmed)) {
-            if (marker_trimmed == "sui_shell") {
-                return migrate_legacy_shell_dir();
-            }
-            return std::string(SHELL_BASE_DIR) + "/" + marker_trimmed;
-        }
-        LOGW("Invalid shell dir marker content: %s", marker_trimmed.c_str());
-    }
-
-    if (access(LEGACY_SHELL_DIR, F_OK) == 0) {
-        return migrate_legacy_shell_dir();
-    }
-
-    std::string new_name = generate_unique_shell_dir_name();
-    if (write_text_atomic(SHELL_DIR_MARKER, new_name + "\n") != 0) {
-        LOGW("write randomized shell dir marker failed with %d: %s", errno, strerror(errno));
-        return LEGACY_SHELL_DIR;
-    }
-    return std::string(SHELL_BASE_DIR) + "/" + new_name;
+    cleanup_stale_shell_dirs();
+    return std::string(SHELL_BASE_DIR) + "/" + generate_unique_shell_dir_name();
 }
 
 static bool build_module_path(char* buffer, size_t buffer_size, const char* root_path,
@@ -379,8 +319,8 @@ static int sui_main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    // Resolve and persist shell workdir before forking so root/shell servers share
-    // the same directory from the first startup tick.
+    // Resolve the shell workdir before forking so root/shell servers share the same
+    // directory from the first startup tick.
     std::string shell_dir_path = resolve_shell_dir_path();
 
     const pid_t parent_pid = getpid();
@@ -401,17 +341,13 @@ static int sui_main(int argc, char** argv) {
         }
         log_context("initial");
 
-        if (access(KSU_NO_ESCAPE_MARKER, F_OK) == 0) {
+        if (ksu_no_escape_requested()) {
             LOGI("KernelSU no-escape protection requested for shell server");
             KsuNoEscapeResult result = ksu_disable_escape_to_root();
             if (result == KsuNoEscapeResult::Enabled) {
                 LOGI("KernelSU no-escape protection enabled for shell server");
             } else if (result == KsuNoEscapeResult::Unsupported) {
-                LOGW("KernelSU no-escape is unsupported; disabling the option and continuing");
-                if (unlink(KSU_NO_ESCAPE_MARKER) != 0 && errno != ENOENT) {
-                    LOGW("failed to disable KernelSU no-escape marker with %d: %s", errno,
-                         strerror(errno));
-                }
+                LOGW("KernelSU no-escape is unsupported");
             } else {
                 LOGW("KernelSU no-escape setup failed with %d: %s; continuing without protection",
                      errno, strerror(errno));
@@ -436,15 +372,11 @@ static int sui_main(int argc, char** argv) {
             exit(EXIT_FAILURE);
         }
 
-        const char* metadata_names[] = {"system_ui", "settings"};
-        for (const char* metadata_name : metadata_names) {
-            char metadata_path[PATH_MAX];
-            snprintf(metadata_path, PATH_MAX, "%s/%s", root_path, metadata_name);
-            char shell_metadata_path[PATH_MAX];
-            snprintf(shell_metadata_path, PATH_MAX, "%s/%s", shell_dir, metadata_name);
-            if (!prepare_shell_runtime_file(metadata_path, shell_metadata_path, 0644)) {
-                exit(EXIT_FAILURE);
-            }
+        char shell_packages_path[PATH_MAX];
+        if (!build_module_path(shell_packages_path, sizeof(shell_packages_path), shell_dir,
+                               "/packages") ||
+            !prepare_shell_runtime_file(SUI_PACKAGES_FILE, shell_packages_path, 0644)) {
+            exit(EXIT_FAILURE);
         }
 
         char shell_dex_path[PATH_MAX];
@@ -500,11 +432,15 @@ static int sui_main(int argc, char** argv) {
         }
 
         app_process(shell_dex_path, shell_dir, "rikka.sui.server.Starter", "sui_shell", "--shell",
-                    false);
+                    nullptr, false);
         exit(EXIT_FAILURE);
     } else {
         // Parent process -> Root Server
-        app_process(dex_path, root_path, "rikka.sui.server.Starter", "sui");
+        const bool ksu_no_escape_unsupported =
+            probe_ksu_no_escape() == KsuNoEscapeResult::Unsupported;
+        const std::string shell_dir_arg = "--shell-dir=" + shell_dir_path;
+        app_process(dex_path, root_path, "rikka.sui.server.Starter", "sui", shell_dir_arg.c_str(),
+                    ksu_no_escape_unsupported ? "--ksu-no-escape-unsupported" : nullptr);
         exit(EXIT_FAILURE);
     }
 

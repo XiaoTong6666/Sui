@@ -28,6 +28,8 @@
 #include <unistd.h>
 #include <sched.h>
 #include <app_process.h>
+#include <config.h>
+#include <misc.h>
 
 static bool is_valid_package_name(const char* package_name) {
     bool segment_start = true;
@@ -52,37 +54,29 @@ static bool is_valid_package_name(const char* package_name) {
     return !segment_start;
 }
 
-static bool read_installed_settings_package(const char* root_path, char* package_name,
-                                            size_t package_name_size) {
-    if (package_name_size == 0) {
+static bool read_installed_settings_package(char* package_name, size_t package_name_size) {
+    if (package_name_size == 0)
         return false;
-    }
     package_name[0] = '\0';
-
-    char path[PATH_MAX]{0};
-    int written = snprintf(path, sizeof(path), "%s/settings", root_path);
-    if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) {
-        return false;
+    const std::string content = read_small_file(SUI_PACKAGES_FILE);
+    size_t offset = 0;
+    // Skip v1, system_ui, package, uid, process and settings lines.
+    for (int i = 0; i < 7; ++i) {
+        const size_t end = content.find('\n', offset);
+        if (end == std::string::npos)
+            return false;
+        if (i == 6) {
+            std::string package = content.substr(offset, end - offset);
+            if (!package.empty() && package.back() == '\r')
+                package.pop_back();
+            if (package.size() >= package_name_size || !is_valid_package_name(package.c_str()))
+                return false;
+            snprintf(package_name, package_name_size, "%s", package.c_str());
+            return true;
+        }
+        offset = end + 1;
     }
-
-    FILE* file = fopen(path, "r");
-    if (file == nullptr) {
-        return false;
-    }
-    bool result = fgets(package_name, package_name_size, file) != nullptr &&
-                  strpbrk(package_name, "\r\n") != nullptr;
-    fclose(file);
-    if (!result) {
-        package_name[0] = '\0';
-        return false;
-    }
-
-    package_name[strcspn(package_name, "\r\n")] = '\0';
-    if (!is_valid_package_name(package_name)) {
-        package_name[0] = '\0';
-        return false;
-    }
-    return true;
+    return false;
 }
 
 /*
@@ -104,7 +98,7 @@ static int uninstall_main(int argc, char** argv) {
     auto root_path = argv[1];
     char settings_package[PATH_MAX]{0};
     bool has_settings_package =
-        read_installed_settings_package(root_path, settings_package, sizeof(settings_package));
+        read_installed_settings_package(settings_package, sizeof(settings_package));
     if (!has_settings_package) {
         LOGW("Cannot read the installed Settings package");
     }

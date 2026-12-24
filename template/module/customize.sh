@@ -40,6 +40,7 @@ extract "$ZIPFILE" 'uninstall.sh' "$MODPATH"
 extract "$ZIPFILE" 'sepolicy.rule' "$MODPATH"
 # Upgrades can reuse an existing module directory.
 rm -f "$MODPATH/logging.sh" "$MODPATH/logcat.sh" "$MODPATH/post-fs-data.sh"
+rm -f "$MODPATH/system_ui" "$MODPATH/settings"
 
 MODDIR="$MODPATH"
 
@@ -145,9 +146,12 @@ set_perm_recursive "$MODPATH/res" 0 0 0700 0600
 
 ui_print "- Extracting files for rish"
 extract "$ZIPFILE" 'rish' "$MODPATH"
-extract "$ZIPFILE" 'post-install.example.sh' "$ROOT_PATH"
+extract "$ZIPFILE" 'post-install.example.sh' "$MODPATH"
 set_perm "$MODPATH/rish" 0 2000 0770
-set_perm "$ROOT_PATH/post-install.example.sh" 0 0 0600
+set_perm "$MODPATH/post-install.example.sh" 0 0 0600
+
+# The example script belongs to the module directory.
+rm -f "$ROOT_PATH/post-install.example.sh"
 
 if [ -f $ROOT_PATH/post-install.sh ]; then
   cat "$ROOT_PATH/post-install.sh" | grep -q "SCRIPT_VERSION=2"
@@ -167,15 +171,16 @@ fi
 
 # Remove unused files
 ui_print "- Removing old files"
-rm -rf /data/adb/sui/res
-rm -rf /data/adb/sui/res.new
-rm -f /data/adb/sui/z
-rm -f /data/adb/sui/com.android.systemui
-rm -f /data/adb/sui/starter
-rm -f /data/adb/sui/sui.dex
-rm -f /data/adb/sui/sui.dex.new
-rm -f /data/adb/sui/sui_wrapper
-rm -f /data/adb/sui/enable_adb_root_once
+rm -rf "$ROOT_PATH/res"
+rm -rf "$ROOT_PATH/res.new"
+rm -f "$ROOT_PATH/z"
+rm -f "$ROOT_PATH/com.android.systemui"
+rm -f "$ROOT_PATH/starter"
+rm -f "$ROOT_PATH/sui.dex"
+rm -f "$ROOT_PATH/sui.dex.new"
+rm -f "$ROOT_PATH/sui_wrapper"
+rm -f "$ROOT_PATH/adbd_inject_prepared"
+rm -f "$ROOT_PATH/enable_adb_root_once"
 
 if [ "$(grep_prop ro.maple.enable)" == "1" ]; then
   ui_print "- Add ro.maple.enable=0"

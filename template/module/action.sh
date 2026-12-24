@@ -1,12 +1,15 @@
-MODDIR=${0%/*}
-if [ ! -r "$MODDIR/system_ui" ]; then
-  log -t Sui "[Action] SystemUI package metadata is missing"
-  exit 1
+PACKAGES="/data/adb/sui/packages"
+if [ -r "$PACKAGES" ]; then
+  {
+    IFS= read -r _version
+    IFS= read -r _tag
+    IFS= read -r SYSTEMUI_PACKAGE
+  } < "$PACKAGES"
+else
+  SYSTEMUI_PACKAGE=
 fi
-
-IFS= read -r SYSTEMUI_PACKAGE < "$MODDIR/system_ui"
 if [ -z "$SYSTEMUI_PACKAGE" ]; then
-  log -t Sui "[Action] SystemUI package metadata is empty"
+  log -t Sui "[Action] SystemUI package metadata is missing"
   exit 1
 fi
 

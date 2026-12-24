@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <config.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -448,8 +449,7 @@ int collect(const std::string& directory, LogApi& api, int sdk) {
 }
 
 bool get_running_pid(const std::string& directory, pid_t& pid) {
-    std::string path = directory + "/logcat.pid";
-    FILE* f = fopen(path.c_str(), "r");
+    FILE* f = fopen(SUI_LOGCAT_LOCK, "r");
     if (!f)
         return false;
     long parsed = 0;
@@ -497,11 +497,7 @@ bool get_running_pid(const std::string& directory, pid_t& pid) {
 
 int start_collector(const std::string& directory, int sdk) {
     umask(0077);
-    if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
-        return 1;
-    chmod(directory.c_str(), 0700);
-    std::string lock_path = directory + "/logcat.lock";
-    int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int lock_fd = open(SUI_LOGCAT_LOCK, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock_fd < 0)
         return 1;
     if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
@@ -516,16 +512,17 @@ int start_collector(const std::string& directory, int sdk) {
         return 1;
     }
     prctl(PR_SET_NAME, kProcessName);
-    std::string pid_path = directory + "/logcat.pid";
-    int pid_fd = open(pid_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (pid_fd >= 0) {
+    if (ftruncate(lock_fd, 0) == 0) {
         char text[40];
         int n = snprintf(text, sizeof(text), "%ld\n", static_cast<long>(getpid()));
-        write_all(pid_fd, text, n);
-        close(pid_fd);
+        if (n > 0) {
+            lseek(lock_fd, 0, SEEK_SET);
+            write_all(lock_fd, text, static_cast<size_t>(n));
+        }
     }
     int rc = collect(directory, api, sdk);
-    unlink(pid_path.c_str());
+    // Best effort; the flock is authoritative.
+    (void)ftruncate(lock_fd, 0);
     close(lock_fd);
     return rc;
 }

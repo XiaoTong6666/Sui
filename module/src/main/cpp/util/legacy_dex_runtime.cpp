@@ -21,6 +21,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <config.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <string>
@@ -270,15 +271,20 @@ void PruneStaleDexRuntimes(bool include_current) {
 
     // A previous release used a fixed /data/system/sui directory. Remove
     // only its recognized files after a reboot, never during live upgrade.
-    const char* install_boot_marker = "/data/adb/sui/install_boot_id";
+    const char* install_boot_marker = SUI_INSTALL_BOOT_ID;
     int marker = open(install_boot_marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     char install_boot[40]{};
     ssize_t bytes = marker >= 0 ? read_eintr(marker, install_boot, sizeof(install_boot)) : -1;
     if (marker >= 0)
         close(marker);
-    if (include_current || (bytes >= 36 && std::string(install_boot, 36) != boot)) {
+    if (bytes >= 36 && (include_current || std::string(install_boot, 36) != boot)) {
+        bool cleaned = true;
         int fixed = openat(parent_fd, "sui", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (fixed >= 0) {
+        if (fixed < 0) {
+            if (errno != ENOENT)
+                cleaned = false;
+        } else {
+            bool removed = false;
             struct stat st{};
             if (fstat(fixed, &st) == 0 && st.st_uid == kSystemUid && S_ISDIR(st.st_mode) &&
                 (st.st_mode & 0777) == 0751) {
@@ -298,11 +304,17 @@ void PruneStaleDexRuntimes(bool include_current) {
                         unlinkat(fixed, "oat", AT_REMOVEDIR);
                     close(oat);
                 }
-                if (unlinkat(parent_fd, "sui", AT_REMOVEDIR) == 0)
+                if (unlinkat(parent_fd, "sui", AT_REMOVEDIR) == 0) {
                     LOGI("removed obsolete fixed legacy runtime");
+                    removed = true;
+                }
             }
             close(fixed);
+            if (!removed)
+                cleaned = false;
         }
+        if (cleaned && unlink(install_boot_marker) != 0 && errno != ENOENT)
+            PLOGE("unlink %s", install_boot_marker);
     }
     closedir(parent);
 }

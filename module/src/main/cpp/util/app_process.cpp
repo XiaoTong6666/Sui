@@ -32,7 +32,8 @@
 #endif
 
 void app_process(const char* dex_path, const char* files_path, const char* main_class,
-                 const char* process_name, const char* extra_arg, bool log_exec) {
+                 const char* process_name, const char* extra_arg, const char* extra_arg2,
+                 bool log_exec) {
     if (setenv("CLASSPATH", dex_path, true)) {
         LOGE("can't set CLASSPATH");
         exit(EXIT_FAILURE);
@@ -94,6 +95,9 @@ void app_process(const char* dex_path, const char* files_path, const char* main_
     ARG_PUSH_FMT(argv, "--files-path=%s", files_path)
     if (extra_arg != nullptr) {
         ARG_PUSH(argv, extra_arg)
+    }
+    if (extra_arg2 != nullptr) {
+        ARG_PUSH(argv, extra_arg2)
     }
     ARG_END(argv)
 
