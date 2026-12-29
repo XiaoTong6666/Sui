@@ -52,6 +52,8 @@
     <string name="toast_adb_root_saved">已儲存喵</string>
     <string name="toast_adb_root_unconfirmed">已儲存，尚未確認生效喵</string>
     <string name="toast_adb_root_applied">已生效喵</string>
+    <string name="toast_adb_root_waiting">已儲存，等待系統 ADB 就緒喵</string>
+    <string name="adb_root_waiting">%1$s（等待系統 ADB 就緒）</string>
     <string name="toast_adb_root_not_applied">啟用失敗喵</string>
     <string name="toast_adb_root_off_not_applied">關閉失敗喵</string>
     <string name="toast_adb_root_failed">更新設定失敗喵</string>

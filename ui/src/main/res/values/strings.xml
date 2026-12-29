@@ -55,6 +55,8 @@
     <string name="toast_adb_root_saved">Saved, meow</string>
     <string name="toast_adb_root_unconfirmed">Saved, apply status unknown, meow</string>
     <string name="toast_adb_root_applied">Applied, meow</string>
+    <string name="toast_adb_root_waiting">Saved, waiting for system ADB, meow</string>
+    <string name="adb_root_waiting">%1$s (waiting for system ADB)</string>
     <string name="toast_adb_root_not_applied">Couldn’t enable ADB Root, meow</string>
     <string name="toast_adb_root_off_not_applied">Couldn’t disable ADB Root, meow</string>
     <string name="toast_adb_root_failed">Couldn’t update settings, meow</string>

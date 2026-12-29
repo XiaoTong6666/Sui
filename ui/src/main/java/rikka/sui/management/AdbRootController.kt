@@ -28,6 +28,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import rikka.sui.server.AdbRootConstants
 import rikka.sui.util.BridgeServiceClient
 import rikka.sui.util.BridgeServiceClient.AdbRootSaveResult
 import rikka.sui.util.Log
@@ -41,6 +42,7 @@ object AdbRootController {
         object Saved : Feedback()
         object Unconfirmed : Feedback()
         object Applied : Feedback()
+        object WaitingForAdb : Feedback()
         data class NotApplied(val enabled: Boolean) : Feedback()
         object SaveFailed : Feedback()
         object RebootRequired : Feedback()
@@ -50,6 +52,7 @@ object AdbRootController {
         val confirmedEnabled: Boolean? = null,
         val savedEnabled: Boolean? = null,
         val znInjectionEnabled: Boolean = false,
+        val waitingForAdb: Boolean = false,
         val busy: Boolean = false,
         val feedback: Feedback? = null,
         val feedbackSeq: Long = 0L,
@@ -90,7 +93,7 @@ object AdbRootController {
     fun onSettingsLoaded(generation: Long, flags: Int?, confirmedQuery: Int) {
         if (generation != settingsGeneration || state.value?.busy == true) return
         if (flags == null) {
-            update { it.copy(confirmedEnabled = null) }
+            update { it.copy(confirmedEnabled = null, waitingForAdb = false) }
             return
         }
         val saved = (flags and BridgeServiceClient.FLAG_ADB_ROOT_ALWAYS) != 0
@@ -103,6 +106,7 @@ object AdbRootController {
                 confirmedEnabled = confirmed,
                 savedEnabled = saved,
                 znInjectionEnabled = zn,
+                waitingForAdb = confirmedQuery == BridgeServiceClient.ADB_ROOT_CONFIRMED_WAITING,
             )
         }
     }
@@ -115,6 +119,7 @@ object AdbRootController {
                 confirmedEnabled = enabled,
                 savedEnabled = enabled,
                 znInjectionEnabled = znInjection,
+                waitingForAdb = false,
             )
         }
     }
@@ -137,23 +142,23 @@ object AdbRootController {
 
     @MainThread
     fun setEnabled(enabled: Boolean) = enqueue {
-        val applied = CompletableDeferred<Boolean>()
+        val applied = CompletableDeferred<Int>()
         val result = withContext(Dispatchers.IO) {
             BridgeServiceClient.setAdbRootEnabled(enabled) { applied.complete(it) }
         }
         when (result) {
             AdbRootSaveResult.LEGACY_REBOOT -> {
-                update { it.copy(savedEnabled = enabled, confirmedEnabled = null) }
+                update { it.copy(savedEnabled = enabled, confirmedEnabled = null, waitingForAdb = false) }
                 emit(Feedback.RebootRequired)
             }
 
             AdbRootSaveResult.ALREADY_ACTIVE -> {
-                update { it.copy(savedEnabled = enabled, confirmedEnabled = enabled) }
+                update { it.copy(savedEnabled = enabled, confirmedEnabled = enabled, waitingForAdb = false) }
                 emit(Feedback.Applied)
             }
 
             AdbRootSaveResult.APPLY_PENDING -> {
-                update { it.copy(savedEnabled = enabled, confirmedEnabled = null) }
+                update { it.copy(savedEnabled = enabled, confirmedEnabled = null, waitingForAdb = false) }
                 awaitApply(applied, enabled)
             }
 
@@ -163,7 +168,7 @@ object AdbRootController {
 
     @MainThread
     fun setZnInjection(enabled: Boolean) = enqueue {
-        val applied = CompletableDeferred<Boolean>()
+        val applied = CompletableDeferred<Int>()
         val result = withContext(Dispatchers.IO) {
             BridgeServiceClient.setAdbRootZnInjection(enabled) { applied.complete(it) }
         }
@@ -174,13 +179,13 @@ object AdbRootController {
             }
 
             AdbRootSaveResult.LEGACY_REBOOT -> {
-                update { it.copy(znInjectionEnabled = enabled, confirmedEnabled = null) }
+                update { it.copy(znInjectionEnabled = enabled, confirmedEnabled = null, waitingForAdb = false) }
                 emit(if (state.value?.savedEnabled == true) Feedback.RebootRequired else Feedback.Saved)
             }
 
             AdbRootSaveResult.APPLY_PENDING -> {
                 // A backend switch only runs while ADB Root is enabled.
-                update { it.copy(savedEnabled = true, confirmedEnabled = null, znInjectionEnabled = enabled) }
+                update { it.copy(savedEnabled = true, confirmedEnabled = null, znInjectionEnabled = enabled, waitingForAdb = false) }
                 awaitApply(applied, enabled = true)
             }
 
@@ -188,16 +193,21 @@ object AdbRootController {
         }
     }
 
-    private suspend fun awaitApply(applied: CompletableDeferred<Boolean>, enabled: Boolean) {
+    private suspend fun awaitApply(applied: CompletableDeferred<Int>, enabled: Boolean) {
         when (withTimeoutOrNull(APPLY_TIMEOUT_MS) { applied.await() }) {
-            true -> {
-                update { it.copy(confirmedEnabled = enabled) }
+            AdbRootConstants.ADB_ROOT_APPLY_ACTIVE -> {
+                update { it.copy(confirmedEnabled = enabled, waitingForAdb = false) }
                 emit(Feedback.Applied)
             }
 
-            false -> emit(Feedback.NotApplied(enabled))
+            AdbRootConstants.ADB_ROOT_APPLY_FAILED -> emit(Feedback.NotApplied(enabled))
 
-            null -> emit(Feedback.Unconfirmed)
+            AdbRootConstants.ADB_ROOT_APPLY_WAITING -> {
+                update { it.copy(confirmedEnabled = null, waitingForAdb = true) }
+                emit(Feedback.WaitingForAdb)
+            }
+
+            else -> emit(Feedback.Unconfirmed)
         }
     }
 

@@ -25,6 +25,11 @@ public final class AdbRootConstants {
     public static final int BINDER_TRANSACTION_getAdbRootConfirmedEnabled = 10015;
     public static final int BINDER_TRANSACTION_setAdbRootZnInjection = 10016;
     public static final String ADB_ROOT_RESULT_DESCRIPTOR = "rikka.sui.IAdbRootApplyResult";
+    // A separate callback transaction keeps older clients from treating waiting as success.
+    public static final int BINDER_TRANSACTION_adbRootWaiting = 2;
+    public static final int ADB_ROOT_APPLY_FAILED = 0;
+    public static final int ADB_ROOT_APPLY_ACTIVE = 1;
+    public static final int ADB_ROOT_APPLY_WAITING = 2;
 
     private AdbRootConstants() {}
 }

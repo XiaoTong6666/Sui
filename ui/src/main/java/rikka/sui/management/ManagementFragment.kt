@@ -334,6 +334,8 @@ class ManagementFragment : AppFragment() {
 
                 AdbRootController.Feedback.Applied -> R.string.toast_adb_root_applied
 
+                AdbRootController.Feedback.WaitingForAdb -> R.string.toast_adb_root_waiting
+
                 is AdbRootController.Feedback.NotApplied ->
                     if (feedback.enabled) {
                         R.string.toast_adb_root_not_applied
@@ -668,9 +670,18 @@ class ManagementFragment : AppFragment() {
         if (!materialUi) MiuixPopupDimOverlay.show(requireActivity())
 
         val confirmed = viewModel.isAdbRootEnabled
+        val state = viewModel.adbRootState.value
+        val selected = if (state?.waitingForAdb == true) state.savedEnabled else confirmed
         popupMenu.menu.findItem(R.id.adb_root_zn_injection)?.isChecked = viewModel.isAdbRootZnInjectionEnabled
-        popupMenu.menu.findItem(R.id.adb_root_always)?.isChecked = confirmed == true
-        popupMenu.menu.findItem(R.id.adb_root_off)?.isChecked = confirmed == false
+        popupMenu.menu.findItem(R.id.adb_root_always)?.isChecked = selected == true
+        popupMenu.menu.findItem(R.id.adb_root_off)?.isChecked = selected == false
+        if (state?.waitingForAdb == true) {
+            val selectedItem = if (selected == true) R.id.adb_root_always else R.id.adb_root_off
+            popupMenu.menu.findItem(selectedItem)?.title = getString(
+                R.string.adb_root_waiting,
+                getString(if (selected == true) R.string.adb_root_always else R.string.adb_root_off),
+            )
+        }
 
         val highlightColor = if (materialUi) {
             requireContext().theme.resolveColor(R.attr.colorPrimary)

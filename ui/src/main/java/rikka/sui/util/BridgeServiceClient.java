@@ -146,7 +146,7 @@ public class BridgeServiceClient {
     }
 
     public interface AdbRootApplyCallback {
-        void onApplied(boolean applied);
+        void onResult(int result);
     }
 
     public enum AdbRootSaveResult {
@@ -161,9 +161,14 @@ public class BridgeServiceClient {
         return new Binder() {
             @Override
             protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                if (code == AdbRootConstants.BINDER_TRANSACTION_adbRootWaiting) {
+                    data.enforceInterface(AdbRootConstants.ADB_ROOT_RESULT_DESCRIPTOR);
+                    onApplied.onResult(AdbRootConstants.ADB_ROOT_APPLY_WAITING);
+                    return true;
+                }
                 if (code != IBinder.FIRST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
                 data.enforceInterface(AdbRootConstants.ADB_ROOT_RESULT_DESCRIPTOR);
-                onApplied.onApplied(data.readInt() != 0);
+                onApplied.onResult(data.readInt());
                 return true;
             }
         };
@@ -221,9 +226,10 @@ public class BridgeServiceClient {
     }
 
     public static final int ADB_ROOT_CONFIRMED_UNKNOWN = -1;
+    public static final int ADB_ROOT_CONFIRMED_WAITING = AdbRootConstants.ADB_ROOT_APPLY_WAITING;
 
     /**
-     * Current confirmed ADB Root state: 0 off, 1 on. UNKNOWN (-1) means there is no
+     * Current ADB Root state: 0 off, 1 on, 2 waiting for system ADB. UNKNOWN (-1) means there is no
      * current confirmation, including when the query fails or the server does not support it.
      */
     public static int getAdbRootConfirmedEnabled() {

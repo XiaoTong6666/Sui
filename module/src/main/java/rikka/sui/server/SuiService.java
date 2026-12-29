@@ -97,7 +97,7 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
             @Override
             public void run() {
                 if (!callback.isBinderAlive() || !configManager.isCurrentAdbRootRequest(request, enabled)) return;
-                Boolean applied = configManager.readAdbRootApplied(request);
+                Integer applied = configManager.readAdbRootApplyResult(request);
                 if (applied == null) {
                     // No final status yet: a timeout does not prove the request was rejected.
                     if (SystemClock.elapsedRealtime() < deadline) worker.postDelayed(this, 100);
@@ -107,8 +107,13 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
                 Parcel payload = Parcel.obtain();
                 try {
                     payload.writeInterfaceToken(AdbRootConstants.ADB_ROOT_RESULT_DESCRIPTOR);
-                    payload.writeInt(applied ? 1 : 0);
-                    callback.transact(IBinder.FIRST_CALL_TRANSACTION, payload, null, IBinder.FLAG_ONEWAY);
+                    if (applied == AdbRootConstants.ADB_ROOT_APPLY_WAITING) {
+                        callback.transact(
+                                AdbRootConstants.BINDER_TRANSACTION_adbRootWaiting, payload, null, IBinder.FLAG_ONEWAY);
+                    } else {
+                        payload.writeInt(applied);
+                        callback.transact(IBinder.FIRST_CALL_TRANSACTION, payload, null, IBinder.FLAG_ONEWAY);
+                    }
                 } catch (RemoteException ignored) {
                     // The management process went away before the result was available.
                 } finally {
@@ -1700,9 +1705,9 @@ public class SuiService extends Service<SuiUserServiceManager, SuiClientManager,
             try {
                 enforceManagerPermission("getAdbRootConfirmedEnabled");
                 if (shellMode) throw new IllegalStateException("ADB Root settings require the root server");
-                Boolean confirmed = configManager.getAdbRootConfirmedEnabled();
+                int confirmed = configManager.getAdbRootConfirmedEnabled();
                 reply.writeNoException();
-                reply.writeInt(confirmed == null ? -1 : (confirmed ? 1 : 0));
+                reply.writeInt(confirmed);
             } catch (Throwable e) {
                 LOGGER.w(e, "getAdbRootConfirmedEnabled");
                 reply.writeException(new RuntimeException("Failed to read ADB Root state", e));

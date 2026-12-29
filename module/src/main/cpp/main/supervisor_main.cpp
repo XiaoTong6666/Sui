@@ -717,7 +717,7 @@ bool CheckAdbPolicy(const std::string& module) {
 constexpr char kAdbdLabel[] = "u:r:adbd:s0";
 
 enum class BootMarkerState { Inactive, Current, Error };
-enum class AdbRootResult { Done, Applied, Failed, Deferred, Retry, Pending };
+enum class AdbRootResult { Done, Applied, Failed, Deferred, Retry, Pending, WaitingForAdb };
 
 bool ModulePaused(const std::string& module);
 
@@ -740,14 +740,14 @@ bool MatchesAdbRootRequest(const std::string& request, bool enabled) {
     return config && config->adb_root_enabled == enabled && config->adb_root_request == request;
 }
 
-void PublishAdbRootApplyStatus(const std::string& request, bool enabled, bool applied) {
+void PublishAdbRootApplyStatus(const std::string& request, bool enabled, const char* state) {
     if (request.empty() || !MatchesAdbRootRequest(request, enabled))
         return;
     char boot[40];
     if (!sui::adbd::ReadBootUuid(boot, sizeof(boot)))
         return;
     // The management IPC record stores the raw kernel boot UUID.
-    const auto status = "v1\n" + request + "\n" + boot + "\n" + (applied ? "active\n" : "failed\n");
+    const auto status = "v1\n" + request + "\n" + boot + "\n" + state + "\n";
     char tmp[] = SUI_ADB_ROOT_APPLY_STATUS ".XXXXXX";
     ScopedFd fd(mkstemp(tmp));
     if (fd.get() < 0) {
@@ -808,6 +808,62 @@ bool AdbdNotStartedOrStopped(pid_t previous_pid) {
     char state[PROP_VALUE_MAX]{};
     __system_property_get("init.svc.adbd", state);
     return (!state[0] || strcmp(state, "stopped") == 0) && AdbdServicePid() <= 0;
+}
+
+bool SystemAdbEnabled() {
+    char wireless[PROP_VALUE_MAX]{};
+    __system_property_get("persist.adb.tls_server.enable", wireless);
+    if (strcmp(wireless, "1") == 0)
+        return true;
+    // UsbDeviceManager publishes this for both legacy and Gadget HAL paths.
+    // sys.usb.config/state may be unused or stale when a Gadget HAL is active.
+    char usb[PROP_VALUE_MAX]{};
+    __system_property_get("persist.sys.usb.config", usb);
+    std::string_view functions(usb);
+    while (!functions.empty()) {
+        const auto end = functions.find(',');
+        if (functions.substr(0, end) == "adb")
+            return true;
+        if (end == std::string_view::npos)
+            break;
+        functions.remove_prefix(end + 1);
+    }
+    return false;
+}
+
+bool AdbdRunning() {
+    char state[PROP_VALUE_MAX]{};
+    __system_property_get("init.svc.adbd", state);
+    return strcmp(state, "running") == 0;
+}
+
+AdbRootResult RestartRunningAdbd(pid_t pid, const std::string& start) {
+    if (pid <= 0 || start.empty())
+        return AdbRootResult::WaitingForAdb;
+    // Property writes can block waiting for init. Keep the existing bounded
+    // child wait so the supervisor continues to service its root/shell pair.
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child == 0) {
+        // This child does not exec, so it must not outlive the inherited locks.
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent)
+            _exit(1);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        // Recheck in the child immediately before submitting to init. Killing
+        // adbd instead would count as an APEX service crash.
+        if (!SystemAdbEnabled() || !AdbdRunning() || AdbdServicePid() != pid ||
+            read_proc_start_time(pid) != start)
+            _exit(2);
+        _exit(__system_property_set("ctl.restart", "adbd") == 0 ? 0 : 1);
+    }
+    const int result = child > 0 ? WaitChild(child, 5) : -1;
+    if (result == 2)
+        return AdbRootResult::WaitingForAdb;
+    if (result == 0)
+        return AdbRootResult::Pending;
+    LOGW("could not request restart of running adbd");
+    return AdbRootResult::Failed;
 }
 
 uint64_t AdbdControlGeneration() {
@@ -1056,15 +1112,16 @@ AdbRootResult RevokePreparedApexAdbRoot(int listener, const std::string& module,
         return CompleteApexRevocation("stock adbd is running");
     if (AdbdNotStartedOrStopped(pid))
         return CompleteApexRevocation("adbd is not running");
-    if (RequestAdbdProperty("ctl.restart", "adbd") != 0) {
-        LOGW("ADB root: could not request adbd restart after APEX detach");
-        return AdbRootResult::Retry;
-    }
+    const auto restart = RestartRunningAdbd(pid, read_proc_start_time(pid));
+    if (restart != AdbRootResult::Pending)
+        return restart == AdbRootResult::Failed ? AdbRootResult::Retry : restart;
 
     const auto deadline = Clock::now() + std::chrono::seconds(3);
     while (!stopping && Clock::now() < deadline) {
         if (adbd_apex_running_stock(AdbdServicePid()))
             return CompleteApexRevocation("stock adbd is running");
+        if (AdbdNotStartedOrStopped(AdbdServicePid()))
+            return CompleteApexRevocation("adbd stopped during revocation");
         ServeAdbdControl(listener, module, 100, session);
     }
     if (stopping)
@@ -1152,11 +1209,9 @@ AdbRootResult StartZnAdbRoot(int listener, const std::string& module, const std:
 
     // Exactly one restart for this request. A failed/ambiguous request or a
     // missing acknowledgment must not cause another restart while still On.
-    const int rc = RequestAdbdProperty("ctl.restart", "adbd");
-    if (rc != 0) {
-        LOGW("ADB root setting saved, but the adbd restart failed: %d", rc);
-        return AdbRootResult::Failed;
-    }
+    const auto restart = RestartRunningAdbd(previous_pid, previous_start);
+    if (restart != AdbRootResult::Pending)
+        return restart;
     // Revocation must request the restart even when its confirmation channel is unavailable.
     if (listener < 0) {
         LOGW("ADB root revocation restart requested, but the ZN control socket is unavailable");
@@ -1168,25 +1223,34 @@ AdbRootResult StartZnAdbRoot(int listener, const std::string& module, const std:
     return AdbRootResult::Pending;
 }
 
-AdbRootResult PollZnAdbRoot(const PendingAdbRoot& pending, const AdbdControlResult& control,
-                            const std::string& module, const std::string& request, bool enabled) {
-    if (!MayApplyZnAdbRoot(module, request, enabled))
-        return AdbRootResult::Deferred;
+bool ZnAdbRootConfirmed(const AdbdControlResult& control, const std::string& request,
+                        bool enabled) {
     const auto expected_decision =
         enabled ? sui::adbd::control::Decision::Allow : sui::adbd::control::Decision::Deny;
     const auto expected_ready = enabled ? sui::adbd::control::ReadyResult::HooksInstalled
                                         : sui::adbd::control::ReadyResult::NoHooks;
+    return control.complete && control.request == request &&
+           control.decision == expected_decision && control.ready == expected_ready &&
+           AdbdServicePid() == control.pid &&
+           read_proc_start_time(control.pid) == control.start_time;
+}
+
+AdbRootResult PollZnAdbRoot(const PendingAdbRoot& pending, const AdbdControlResult& control,
+                            const std::string& module, const std::string& request, bool enabled) {
+    if (!MayApplyZnAdbRoot(module, request, enabled))
+        return AdbRootResult::Deferred;
     const bool fresh =
         control.pid != pending.previous_pid ||
         (!pending.previous_start.empty() && control.start_time != pending.previous_start);
-    if (control.complete && fresh && control.request == request &&
-        control.decision == expected_decision && control.ready == expected_ready &&
-        AdbdServicePid() == control.pid &&
-        read_proc_start_time(control.pid) == control.start_time) {
+    if (fresh && ZnAdbRootConfirmed(control, request, enabled)) {
         LOGI("ADB root ZN %s confirmed for adbd pid=%d",
              enabled ? "hook installation" : "hook removal", control.pid);
         return AdbRootResult::Applied;
     }
+    if (AdbdNotStartedOrStopped(AdbdServicePid()))
+        return enabled ? AdbRootResult::WaitingForAdb : AdbRootResult::Applied;
+    if (enabled && !SystemAdbEnabled())
+        return AdbRootResult::WaitingForAdb;
     if (Clock::now() < pending.deadline)
         return AdbRootResult::Pending;
     if (!enabled && StockAdbdStartedAfter(pending)) {
@@ -1210,6 +1274,8 @@ AdbRootResult PollBindMountAdbRoot(const PendingAdbRoot& pending, const std::str
                                    const std::string& request) {
     if (!MayPrepareAdbRoot(module, request))
         return AdbRootResult::Deferred;
+    if (!SystemAdbEnabled() || AdbdNotStartedOrStopped(AdbdServicePid()))
+        return AdbRootResult::WaitingForAdb;
     const pid_t pid = AdbdServicePid();
     if ((pid != pending.previous_pid || (!pending.previous_start.empty() &&
                                          read_proc_start_time(pid) != pending.previous_start)) &&
@@ -1229,6 +1295,8 @@ AdbRootResult PrepareAdbRoot(int listener, const std::string& module, const std:
                              std::optional<PendingAdbRoot>& pending) {
     if (!MayPrepareAdbRoot(module, request))
         return AdbRootResult::Deferred;
+    if (!SystemAdbEnabled() || !AdbdRunning() || AdbdServicePid() <= 0)
+        return AdbRootResult::WaitingForAdb;
     auto config = ReadAdbRootConfig();
     const bool inject = config && config->adb_root_zn;
     if (!CheckAdbPolicy(module))
@@ -1280,11 +1348,9 @@ AdbRootResult PrepareAdbRoot(int listener, const std::string& module, const std:
         return AdbRootResult::Applied;
     }
     const auto previous_start = previous_pid > 0 ? read_proc_start_time(previous_pid) : "";
-    const int request_rc = RequestAdbdProperty("ctl.restart", "adbd");
-    if (request_rc != 0) {
-        LOGW("could not request adbd restart after late-start setup: %d", request_rc);
-        return AdbRootResult::Retry;
-    }
+    const auto restart = RestartRunningAdbd(previous_pid, previous_start);
+    if (restart != AdbRootResult::Pending)
+        return restart == AdbRootResult::Failed ? AdbRootResult::Retry : restart;
     LOGI("ADB root preparation: adbd restart request accepted");
     if (request.empty())
         return AdbRootResult::Done;
@@ -1296,7 +1362,8 @@ AdbRootResult PrepareAdbRoot(int listener, const std::string& module, const std:
 void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool resumed,
                       std::optional<bool>& last_enabled, std::string& last_request,
                       std::optional<Clock::time_point>& next_action, unsigned& attempts,
-                      std::optional<PendingAdbRoot>& pending, const AdbdControlResult& control,
+                      bool& waiting_for_adb, std::optional<PendingAdbRoot>& pending,
+                      const AdbdControlResult& control,
                       std::optional<AdbdControlSession>& session) {
     constexpr unsigned kMaxAttempts = 5;
     const auto config = ReadAdbRootConfig();
@@ -1312,6 +1379,7 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
         last_request = request;
         next_action = Clock::now();
         attempts = 0;
+        waiting_for_adb = false;
         pending.reset();
     }
 
@@ -1322,15 +1390,31 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
                      : PollBindMountAdbRoot(*pending, module, request);
         if (result == AdbRootResult::Pending)
             return;
-        pending.reset();
+        if (result == AdbRootResult::WaitingForAdb) {
+            // Keep the outstanding restart across a system stop/start. Reissuing
+            // it could repeatedly restart adbd and exhaust ZN's injection budget.
+            pending->deadline = Clock::now() + std::chrono::seconds(10);
+        } else {
+            pending.reset();
+        }
         if (result == AdbRootResult::Deferred && paused && enabled)
             next_action = Clock::now();
     } else {
         // An On request stays queued while paused. Still reconcile an explicit Off.
-        if (!next_action || (enabled && paused) || Clock::now() < *next_action)
+        if (!next_action || (enabled && paused))
             return;
-        result = enabled ? PrepareAdbRoot(listener, module, request, pending)
-                         : RevokePreparedApexAdbRoot(listener, module, session);
+        if (enabled && config->adb_root_zn && SystemAdbEnabled() &&
+            ZnAdbRootConfirmed(control, request, true) && StockAdbdReadyForZn(control.pid)) {
+            // A natural system start can finish ZN setup while the request is
+            // waiting. Its successful handshake needs no additional restart.
+            LOGI("ADB root ZN confirmed after system ADB start for pid=%d", control.pid);
+            result = AdbRootResult::Applied;
+        } else {
+            if (Clock::now() < *next_action || (enabled && config->adb_root_zn && session))
+                return;
+            result = enabled ? PrepareAdbRoot(listener, module, request, pending)
+                             : RevokePreparedApexAdbRoot(listener, module, session);
+        }
         if (!enabled && result == AdbRootResult::Done)
             result = StartZnAdbRoot(listener, module, request, false, pending);
         if (result == AdbRootResult::Pending) {
@@ -1347,9 +1431,22 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
     }
     if (result == AdbRootResult::Deferred)
         return;
+    if (result == AdbRootResult::WaitingForAdb) {
+        if (!waiting_for_adb) {
+            PublishAdbRootApplyStatus(request, enabled, "waiting_adb");
+            LOGI("ADB root setting saved; waiting for system ADB");
+            waiting_for_adb = true;
+        }
+        // Waiting for Android is not a failed attempt. Revisit the saved
+        // request when its USB or wireless debugging service becomes ready.
+        next_action = Clock::now() + std::chrono::seconds(1);
+        return;
+    }
     if (result != AdbRootResult::Retry) {
         if (result == AdbRootResult::Applied || result == AdbRootResult::Failed)
-            PublishAdbRootApplyStatus(request, enabled, result == AdbRootResult::Applied);
+            PublishAdbRootApplyStatus(request, enabled,
+                                      result == AdbRootResult::Applied ? "active" : "failed");
+        waiting_for_adb = false;
         if (!enabled && result == AdbRootResult::Applied && MatchesAdbRootRequest(request, false)) {
             if (unlink(SUI_SECLABEL_FILE) == 0)
                 LOGI("ADB root off: removed %s", SUI_SECLABEL_FILE);
@@ -1364,7 +1461,7 @@ void ReconcileAdbRoot(int listener, const std::string& module, bool paused, bool
         next_action = Clock::now() + delay;
     } else {
         next_action.reset();
-        PublishAdbRootApplyStatus(request, enabled, false);
+        PublishAdbRootApplyStatus(request, enabled, "failed");
         LOGW("ADB root %s remains unresolved after %u attempts",
              enabled ? "preparation" : "revocation", attempts);
     }
@@ -1630,6 +1727,7 @@ int RunSupervisor(const std::string& module) {
     std::string last_adb_root_request;
     std::optional<Clock::time_point> next_adb_root_action;
     unsigned adb_root_attempts = 0;
+    bool waiting_for_adb = false;
     std::optional<PendingAdbRoot> pending_adb_root;
     std::optional<AdbdControlSession> adbd_session;
     bool resumed_pending = false;
@@ -1799,7 +1897,7 @@ int RunSupervisor(const std::string& module) {
         const auto adbd_result = ServeAdbdControl(adbd_control.get(), module, 0, adbd_session);
         ReconcileAdbRoot(adbd_control.get(), module, paused, resumed, last_adb_root_enabled,
                          last_adb_root_request, next_adb_root_action, adb_root_attempts,
-                         pending_adb_root, adbd_result, adbd_session);
+                         waiting_for_adb, pending_adb_root, adbd_result, adbd_session);
         if (paused) {
             // Keep the lock and finish draining our children. Removing both
             // markers restarts the pair without another service.sh event.

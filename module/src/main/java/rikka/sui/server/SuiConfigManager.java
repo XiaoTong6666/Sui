@@ -536,7 +536,8 @@ public class SuiConfigManager extends ConfigManager {
         String request = UUID.randomUUID().toString();
         if (settings.adbRootEnabled == enabled) {
             if (!settings.adbRootRequest.isEmpty()
-                    && Boolean.TRUE.equals(readAdbRootApplied(settings.adbRootRequest))) {
+                    && Integer.valueOf(AdbRootConstants.ADB_ROOT_APPLY_ACTIVE)
+                            .equals(readAdbRootApplyResult(settings.adbRootRequest))) {
                 return null;
             }
         }
@@ -561,14 +562,18 @@ public class SuiConfigManager extends ConfigManager {
         return request;
     }
 
-    @Nullable public synchronized Boolean getAdbRootConfirmedEnabled() {
+    public synchronized int getAdbRootConfirmedEnabled() {
         Settings settings = readSettings();
         // Missing or unreadable request token cannot confirm any state.
-        if (settings.adbRootRequest.isEmpty()) return null;
+        if (settings.adbRootRequest.isEmpty()) return -1;
         // Only an active status confirms the saved state; "failed" does not confirm the opposite.
-        return Boolean.TRUE.equals(readAdbRootApplied(settings.adbRootRequest))
-                ? Boolean.valueOf(settings.adbRootEnabled)
-                : null;
+        Integer result = readAdbRootApplyResult(settings.adbRootRequest);
+        if (Integer.valueOf(AdbRootConstants.ADB_ROOT_APPLY_WAITING).equals(result)) {
+            return AdbRootConstants.ADB_ROOT_APPLY_WAITING;
+        }
+        return Integer.valueOf(AdbRootConstants.ADB_ROOT_APPLY_ACTIVE).equals(result)
+                ? (settings.adbRootEnabled ? 1 : 0)
+                : -1;
     }
 
     synchronized boolean isCurrentAdbRootRequest(String request, boolean enabled) {
@@ -576,7 +581,7 @@ public class SuiConfigManager extends ConfigManager {
         return settings.adbRootEnabled == enabled && request.equals(settings.adbRootRequest);
     }
 
-    @Nullable Boolean readAdbRootApplied(String request) {
+    @Nullable Integer readAdbRootApplyResult(String request) {
         try (BufferedReader boot = new BufferedReader(new FileReader(BOOT_ID));
                 BufferedReader result = new BufferedReader(new FileReader(ADB_ROOT_APPLY_STATUS))) {
             String bootId = boot.readLine();
@@ -586,8 +591,9 @@ public class SuiConfigManager extends ConfigManager {
                     || !bootId.equals(result.readLine())) return null;
             String status = result.readLine();
             if (result.readLine() != null) return null;
-            if ("active".equals(status)) return true;
-            if ("failed".equals(status)) return false;
+            if ("active".equals(status)) return AdbRootConstants.ADB_ROOT_APPLY_ACTIVE;
+            if ("failed".equals(status)) return AdbRootConstants.ADB_ROOT_APPLY_FAILED;
+            if ("waiting_adb".equals(status)) return AdbRootConstants.ADB_ROOT_APPLY_WAITING;
         } catch (IOException ignored) {
         }
         return null;
